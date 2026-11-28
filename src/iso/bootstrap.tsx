@@ -1,35 +1,89 @@
 import { loadableReady } from '@loadable/component'
-import React from "react";
+import React, { Suspense } from "react";
 import { createRoot, hydrateRoot, type Root } from "react-dom/client";
 import { Provider } from "react-redux";
 import { BrowserRouter } from "react-router-dom";
-import { IPageRouter } from "../interface.js";
+import { IBootstrapOptions, IPageRouter } from "../interface.js";
 import { getStore } from "./getStore.js";
+import { preloadLoadables, preloadRouteLoadables } from "./libs/loadablePreload.js";
+import { preloadRemoteComponents } from "./libs/remoteRuntime.js";
+import { ensureBootSlices } from "./libs/componentData.js";
+import { setNavigationContext } from "./libs/apps.js";
+import { getBoot, getBootUsedRemotes } from "./libs/boot.js";
+import { joinUrl, normalizeBasePath } from "./libs/routePaths.js";
 import RouteContainer from "./components/RouteContainer/index.js";
 import appState from "./libs/state.js";
 
-export function bootstrap(pageRouter: IPageRouter[]) {
+function warnOnDoublePrefix(externalBase: string, spaBase: string): void {
+    if (externalBase === "/" || spaBase === "/") {
+        return;
+    }
+    if (externalBase === spaBase || externalBase.endsWith(spaBase)) {
+        console.warn(
+            "[mizar] bootstrap basename and apps.json basePath look duplicated: "
+            + `basename=${externalBase}, basePath=${spaBase}. `
+            + "basename is only the external reverse-proxy prefix; basePath already covers the app prefix.",
+        );
+    }
+}
+
+export function bootstrap(pageRouter: IPageRouter[], options: IBootstrapOptions = {}) {
     return async (id = "app"): Promise<Root> => {
+        const container = document.getElementById(id);
+        if (!container) {
+            throw new Error(`mizar bootstrap: container #${id} not found`);
+        }
+        const boot = getBoot();
+        if (!boot) {
+            throw new Error("mizar bootstrap: window.__MIZAR__ is missing");
+        }
+        if (boot.render.mode === "no-hydrate") {
+            return undefined as any;
+        }
+
+        await loadableReady();
+        const externalBase = normalizeBasePath(options.basename || "/");
+        const spaBase = normalizeBasePath(boot.app.base || "/");
+        const routerBase = joinUrl(externalBase, spaBase);
+        warnOnDoublePrefix(externalBase, spaBase);
+        setNavigationContext({
+            router: pageRouter,
+            externalBase,
+            spaBase,
+            mode: options.navigation === "client" ? "client" : "server",
+        });
+        await preloadRouteLoadables(pageRouter, routerBase === "/" ? undefined : routerBase);
+        const unavailable = (boot.remotes && boot.remotes.unavailable) || {};
+        const usedRemotes = getBootUsedRemotes().filter((moduleId) => {
+            const slash = moduleId.indexOf("/");
+            const name = slash > 0 ? moduleId.slice(0, slash) : moduleId;
+            const entry = unavailable[name];
+            return !(entry && (entry.retryAfterMs || 0) > 0);
+        });
+        await preloadRemoteComponents(usedRemotes);
+        await preloadLoadables();
+
+        const store = getStore();
+        // Hydration must see the same remote slices the server created. Do this
+        // before hydrateRoot: preloaded keys are replayed once their reducer is
+        // mounted on the host store.
+        ensureBootSlices(store, boot);
         const AppJSX = (
-            <Provider
-                serverState={(window as any).__PRELOADED_STATE__}
-                store={getStore()}
-            >
-                <BrowserRouter>
-                    <RouteContainer pageRouter={pageRouter} />
+            <Provider store={store}>
+                <BrowserRouter basename={routerBase === "/" ? undefined : routerBase}>
+                    <Suspense fallback={null}>
+                        <RouteContainer pageRouter={pageRouter} />
+                    </Suspense>
                 </BrowserRouter>
             </Provider>
         );
-        const container = document.getElementById(id);
         let root;
-        await loadableReady(() => {
-            if ((window as any).__onlyCSR__ === false) {
-                root = hydrateRoot(container, AppJSX);
-            } else {
-                root = createRoot(container);
-                root.render(AppJSX);
-            }
-        });
+        if (boot.render.mode === "hydrate") {
+            root = hydrateRoot(container, AppJSX);
+        } else {
+            root = createRoot(container);
+            root.render(AppJSX);
+        }
         appState.isClientBootstraped = true;
         return root;
     };

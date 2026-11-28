@@ -20,7 +20,7 @@ export async function loadLoadableElement(element): Promise<ReactNode|null> {
 
 export default function (pageRouter: IPageRouter[], path: string): RouteMatch | null {
     const branch = matchRoutes(pageRouter, path);
-    let matched = null;
+    let matched;
     if (branch) {
         matched = branch[branch.length - 1];
         // if (matched.route && matched.route.element) {

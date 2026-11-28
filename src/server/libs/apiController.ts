@@ -26,14 +26,16 @@ function getMatchedApiPath(path: string): {
 }
 
 export default async (req, res) => {
-    logger.info("api req.path", req.path);
-    logger.info("api req.body", req.body);
-    logger.info("api req.query", req.query);
-    const method = req.method;
+    logger.debug("api req.path", req.path);
+    logger.debug("api req.body", req.body);
+    logger.debug("api req.query", req.query);
+    const method = String(req.method || "GET").toLowerCase();
     let apiPath = req.path; // .replace(/^\//, "");
     // 根据path找到并调用对应的api方法
     // apiPath期望的形式: path/method
-    if (!/^(?:\/[A-Za-z][A-Za-z0-9]*?)+$/.test(apiPath)) {
+    // Allow letters, digits, hyphen, underscore, dot and tilde in API path
+    // segments. Framework endpoints use a leading underscore (_mizar).
+    if (!/^(?:\/[A-Za-z0-9_][A-Za-z0-9._~-]*)+$/.test(apiPath)) {
         res.status(404).end();
         logger.warn("不合法的API请求: " + apiPath);
         return;

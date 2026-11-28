@@ -1,58 +1,26 @@
 import React from "react";
-import { combineReducers } from "redux";
 import type { Params, RouteMatch } from "react-router-dom";
-import { pageInit } from "../../config/index.js";
 import type { IInitialRenderData, IMatchedRouteCom, IPageRouter } from "../../interface.js";
-import { getStore } from "../getStore.js";
 import { fetchWithRequestObject } from "../fetch.js";
 import getLogger from "../utils/logger.js";
-import appState from "./state.js";
+import {
+    findReducerEntries,
+    type IReducerEntry,
+} from "./reducerRegistry.js";
+
+export {
+    assertNoReducerConflicts,
+    registerReducerConflict,
+    registerRedux,
+} from "./reducerRegistry.js";
 
 const logger = getLogger().getLogger("iso/libs/metaCollector");
-
-const finalReducer = {};
-const reducerComponentMap = {};
-
-function finalPageReducer(pageReducer, reducerName) {
-    // reducer中间件
-    return (state, action) => {
-        if (action.type.startsWith(pageInit)) {
-            // 页面初始数据获取后触发的dispatch
-            // 理论上只需要触发preloadData中包含的reducerName对应reducer即可
-            // action.type中包含的reducerName和此处存储的reduerName不相等，直接返回state
-            const rg = new RegExp("^" + pageInit + "(.+)$");
-            const matched = rg.exec(action.type);
-            if (matched && matched[1] === reducerName) {
-                // const nextState = pageReducer(state, action);
-                return {
-                    ...state,
-                    ...action.data,
-                };
-            }
-            return state;
-        }
-        return pageReducer(state, action);
-    };
-}
-
-export function registerRedux(reducer, reducerName, component, subComponents) {
-    finalReducer[reducerName] = finalPageReducer(reducer, reducerName);
-    reducerComponentMap[reducerName] = { component, reducer, subComponents };
-    if (appState.isClientBootstraped) {
-        const store = getStore();
-        store.replaceReducer(combineReducers(finalReducer));
-    }
-}
-
-export function getRootReducer(): any {
-    return combineReducers(finalReducer);
-}
 
 export function getMatchedComponent(matchedRoute: RouteMatch): {
     element: React.ReactNode;
     pageComName?: string;
     params?: Params;
- } | null {
+} | null {
     if (matchedRoute.route.element) {
         return {
             params: matchedRoute.params,
@@ -63,89 +31,119 @@ export function getMatchedComponent(matchedRoute: RouteMatch): {
     return null;
 }
 
-export async function getInitialData(matchedPageCom: IMatchedRouteCom, request): Promise<IInitialRenderData> {
-    // 该方法根据路由和请求找到对应的组件获取初始数据。被client端RouterContainer和server端路由入口调用。
-    if (matchedPageCom && matchedPageCom.element) {
-        const component = matchedPageCom.element;
-        // if (typeof matchedPageCom.element.load === "function") {
-        //     component = await component.load();
-        // }
-        const { preloadData, pageReducerName } = await collectPreloadData(
-            reducerComponentMap, component, request, {
-                body: request.body || {},
-                query: request.query || {},
-                params: matchedPageCom.params ? {
-                    ...matchedPageCom.params,
-                } : {},
-            });
-        return {
-            preloadData,
-            pageReducerName,
-            pageComName: matchedPageCom.pageComName,
-        };
-    } else {
+/**
+ * Page data collection.
+ *
+ * Page's own reducer keeps its base name. Sub-components are collected under
+ * `<pageKey>.<componentId>` so the same component used by two pages produces
+ * two independent store slices. Remote components are NOT part of this path:
+ * RemoteBoundary owns their transport and mounts their scoped slice.
+ */
+export async function getInitialData(
+    matchedPageCom: IMatchedRouteCom,
+    request: any,
+    pageKey = "",
+): Promise<IInitialRenderData> {
+    if (!matchedPageCom || !matchedPageCom.element) {
         return {
             preloadData: {},
             pageComName: "",
             pageReducerName: "",
         };
     }
-}
-
-async function getSinglePreloadData(component, reducer, request, params): Promise<any> {
-    let initialData = {};
-    if (component.getInitialData) {
-        try {
-            initialData = await component.getInitialData(
-                fetchWithRequestObject(request),
-                params
-            );
-            // logger.info("getSinglePreloadData initialData", initialData);
-        } catch (e) {
-            logger.warn("业务方未捕获初始数据获取失败的异常 ", e);
+    const component: any = matchedPageCom.element;
+    // A loadable page must be preloaded before lookup: its module evaluation is
+    // what calls connect() and registers the reducer.
+    if (component && component.type) {
+        const loadFn = typeof component.type.load === "function"
+            ? component.type.load
+            : (typeof component.type.preload === "function" ? component.type.preload : null);
+        if (loadFn) {
+            try {
+                await loadFn.call(component.type);
+            } catch (e) {
+                logger.warn("loadable page preload failed: ", e);
+            }
         }
-    } else {
-        logger.info("component dont have getInitialData method.");
     }
-    let initialState = reducer(undefined, {});
-    initialState = typeof initialState === "object" ? initialState : {};
+    const { preloadData, pageReducerName } = await collectPreloadData(
+        component,
+        request,
+        {
+            body: request.body || {},
+            query: request.query || {},
+            params: matchedPageCom.params ? { ...matchedPageCom.params } : {},
+        },
+        matchedPageCom.pageComName,
+        pageKey,
+        true,
+    );
     return {
-        ...initialState,
-        ...initialData,
+        preloadData,
+        pageReducerName,
+        pageComName: matchedPageCom.pageComName,
     };
 }
 
-async function collectPreloadData(rcMap, targetComponent, request, params) {
-    let preloadData = {};
-    let pageReducerName = "";
-    await Promise.all(
-        Object.keys(rcMap)
-            .map(async reducerName => {
-                const isCompEqual = rcMap[reducerName].component === targetComponent;
-                const isCompTypeEqual = rcMap[reducerName].component === targetComponent.type; // 客户端路由切换react-router v6 route.element.type才是原component
-                if (isCompEqual || isCompTypeEqual) {
-                    pageReducerName = reducerName;
-                    const reducer = rcMap[reducerName].reducer;
-                    const subComponents = rcMap[reducerName].subComponents;
-                    const currComponent = rcMap[reducerName].component;
-                    // 找到当前页的组件
-                    preloadData[reducerName] = await getSinglePreloadData(
-                        currComponent, reducer, request, params);
-                    if (subComponents) {
-                        await Promise.all(
-                            subComponents.map(async subComponent => {
-                                const subComPreloadData = await collectPreloadData(
-                                    rcMap, subComponent, request, params
-                                );
-                                preloadData = {
-                                    ...preloadData,
-                                    ...subComPreloadData.preloadData,
-                                };
-                            }),
-                        );
-                    }
-                }
-            }),
-    );
+async function getSinglePreloadData(entry: IReducerEntry, request, options): Promise<any> {
+    let initialData = {};
+    if (entry.component && typeof entry.component.getInitialData === "function") {
+        try {
+            initialData = await entry.component.getInitialData(
+                fetchWithRequestObject(request),
+                options,
+            );
+        } catch (e) {
+            logger.warn("业务方未捕获初始数据获取失败的异常 ", e);
+        }
+    } else if (entry.component) {
+        logger.info("component dont have getInitialData method.");
+    }
+    let initialState = entry.reducer(undefined, { type: "@@mizar/INIT" });
+    initialState = initialState && typeof initialState === "object" ? initialState : {};
+    return {
+        ...initialState,
+        ...(initialData && typeof initialData === "object" ? initialData : {}),
+    };
+}
+
+async function collectPreloadData(
+    targetComponent: any,
+    request: any,
+    options: { body: any; query: any; params: any },
+    targetName?: string,
+    pageKey = "",
+    isPageEntry = false,
+): Promise<{ preloadData: Record<string, any>; pageReducerName: string }> {
+    const preloadData: Record<string, any> = {};
+    const matchedEntries = findReducerEntries(targetComponent, targetName);
+    if (matchedEntries.length === 0) {
+        return { preloadData, pageReducerName: "" };
+    }
+    const primary = isPageEntry
+        ? (matchedEntries.find((entry) => entry.id === targetName) || matchedEntries[0])
+        : matchedEntries[0];
+    const pageReducerName = isPageEntry ? primary.id : "";
+
+    for (const entry of matchedEntries) {
+        const key = isPageEntry && entry === primary
+            ? entry.id
+            : (pageKey ? `${pageKey}.${entry.id}` : entry.id);
+        preloadData[key] = await getSinglePreloadData(entry, request, options);
+        if (entry.subComponents) {
+            for (const subComponent of entry.subComponents) {
+                const nested = await collectPreloadData(
+                    subComponent,
+                    request,
+                    options,
+                    undefined,
+                    pageKey,
+                    false,
+                );
+                Object.assign(preloadData, nested.preloadData);
+            }
+        }
+    }
+
     return { preloadData, pageReducerName };
 }

@@ -2,8 +2,12 @@ import type { Request } from "express";
 import { getInitialData } from "../../iso/libs/metaCollector.js";
 import type { IInitialRenderData, IMatchedRouteCom } from "../../interface.js";
 
-export default async function getSSRInitialData(matchedPageCom: IMatchedRouteCom , req: Request): Promise<IInitialRenderData> {
-    const initialData = await getInitialData(matchedPageCom, req);
+export default async function getSSRInitialData(
+    matchedPageCom: IMatchedRouteCom,
+    req: Request,
+    pageKey = "",
+): Promise<IInitialRenderData> {
+    const initialData = await getInitialData(matchedPageCom, req, pageKey);
     let preloadData: unknown = {};
     let pageReducerName = "";
     if (initialData.preloadData) {

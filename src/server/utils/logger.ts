@@ -50,8 +50,10 @@ export default function getLogger(): any {
             },
             "categories": {
                 "debug": { "appenders": ["out"], "level": "DEBUG" },
-                "default": { "appenders": ["app", "errors"], "level": "DEBUG" },
-                "http": { "appenders": ["access"], "level": "DEBUG" }
+                // INFO by default: per-request routing/API details are debug
+                // level, errors still go to errors.log.
+                "default": { "appenders": ["app", "errors"], "level": "INFO" },
+                "http": { "appenders": ["access"], "level": "INFO" }
             }
         };
         if (process.env.NODE_ENV === 'production') {

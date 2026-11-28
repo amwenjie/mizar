@@ -1,3 +1,4 @@
+import React from "react";
 import { IGetMetaFn, IMetaProps } from "../../interface.js";
 import getLogger from "../utils/logger.js";
 import checkPositivePath from "../utils/checkPositivePath.js";
@@ -33,10 +34,12 @@ export default function handleMeta(publicPath, getMeta: IGetMetaFn | IMetaProps 
         });
     }
     if (finalMeta.links) {
-        finalMeta.links = finalMeta.links.map((link) => {
-            if (link.props.href) {
-                link.props.href = getFinalPath(link.props.href);
-                return link;
+        // Do not mutate the user's shared meta object: links are React elements
+        // and this function runs once per app at startup (and could run again
+        // for a rebuilt app table).
+        finalMeta.links = finalMeta.links.map((link: any) => {
+            if (link && link.props && link.props.href) {
+                return React.cloneElement(link, { href: getFinalPath(link.props.href) });
             }
             return link;
         });
@@ -47,7 +50,7 @@ export default function handleMeta(publicPath, getMeta: IGetMetaFn | IMetaProps 
     if (!finalMeta.scripts) {
         finalMeta.scripts = [];
     }
-    logger.info("finalMeta: ", finalMeta);
+    logger.debug("finalMeta: ", finalMeta);
     return finalMeta;
 }
 

@@ -29,6 +29,59 @@ const protocalPortMap = {
     "wss:": 443,
 };
 
+const SENSITIVE_QUERY_KEYS = [
+    "token",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "client_secret",
+    "apikey",
+    "api_key",
+    "api-key",
+    "authorization",
+    "auth",
+    "session",
+    "sessionid",
+    "session_id",
+    "cookie",
+    "sig",
+    "signature",
+    "sign",
+    "code",
+    "key",
+];
+
+/**
+ * Replace the value of sensitive query parameters before logging a URL.
+ * Access logs are collected/exported far more widely than application logs.
+ */
+export function redactUrl(url: string): string {
+    if (!url || url.indexOf("?") === -1) {
+        return url || "";
+    }
+    const [pathname, query] = url.split("?", 2);
+    const redacted = query.split("&").map((pair) => {
+        const [rawKey, rawValue] = pair.split("=", 2);
+        let key = rawKey;
+        try {
+            key = decodeURIComponent(rawKey);
+        } catch {
+            key = rawKey;
+        }
+        if (rawValue === undefined) {
+            return rawKey;
+        }
+        return SENSITIVE_QUERY_KEYS.includes(key.toLowerCase())
+            ? `${rawKey}=***`
+            : `${rawKey}=${rawValue}`;
+    });
+    return `${pathname}?${redacted.join("&")}`;
+}
+
 // if (IS_DEBUG_MODE) {
 //     (await import("source-map-support")).install();
 // }
@@ -63,6 +116,14 @@ interface ISingleRouteCorsOption {
     corsOptions: CorsOptions | CorsOptionsDelegate;
 }
 
+interface IServerAssetsOption {
+    /** URL mount, default "/_mizar/remotes". */
+    path?: string;
+    /** Directory on disk, default "./server/remotes". */
+    directory?: string;
+    staticOption?: ServeStatic.ServeStaticOptions;
+}
+
 interface IWebServerOption {
     notSSR?: boolean;
     access?: any;
@@ -75,6 +136,10 @@ interface IWebServerOption {
     proxy?: string | IServerProxyRouter | IServerProxyOption[];
     middleware?: any;
     static?: IStaticOption[];
+    /** Terminal 404 body: HTML string or a per-request renderer. */
+    notFound?: string | ((req: Request) => string);
+    /** Server-to-server remote assets, never part of the CDN-synced directory. */
+    serverAssets?: IServerAssetsOption;
     secureHeaderOptions?: HelmetOptions | false;
     corsOptions?: CorsOptions | CorsOptionsDelegate | ISingleRouteCorsOption[];
     onServerClosed?: () => void;
@@ -89,7 +154,14 @@ const log = logger.getLogger("server/index");
 class WebServer {
     private state = false;
     private options: any;
-    private routers: (Express.RequestHandler | Express.ErrorRequestHandler)[];
+    private routers: (Express.RequestHandler | Express.ErrorRequestHandler)[] = [];
+    /** Extra CSP origins contributed by runtime remotes. */
+    private cspSources = {
+        script: [] as string[],
+        style: [] as string[],
+        connect: [] as string[],
+        font: [] as string[],
+    };
 
     protected name = "WebServer";
 
@@ -112,9 +184,29 @@ class WebServer {
             ...options,
         };
         this.setupApp();
+        this.app.locals.mizarNotFound = this.options.notFound;
         this.setHealthCheck();
         this.errorEventHandler();
         this.createServer();
+    }
+
+    /**
+     * Allow runtime remotes to extend script/style/connect/font CSP sources
+     * without hand-maintaining every remote origin in the project config.
+     */
+    public addCspSources(sources?: Partial<typeof this.cspSources>): this {
+        if (!sources) {
+            return this;
+        }
+        for (const key of Object.keys(this.cspSources) as Array<keyof typeof this.cspSources>) {
+            const values = sources[key] || [];
+            for (const value of values) {
+                if (value && !this.cspSources[key].includes(value)) {
+                    this.cspSources[key].push(value);
+                }
+            }
+        }
+        return this;
     }
 
     private checkServerStarted(): boolean {
@@ -294,6 +386,9 @@ class WebServer {
             static: () => {
                 this.setupStaticFeature();
             },
+            serverAssets: () => {
+                this.setupServerAssetsFeature();
+            },
             middleware: () => {
                 if (this.options.middleware) {
                     this.setupMiddleware();
@@ -306,7 +401,7 @@ class WebServer {
             },
         };
 
-        const runnableFeatures = [];
+        const runnableFeatures: string[] = [];
 
         runnableFeatures.push("access");
 
@@ -335,6 +430,7 @@ class WebServer {
         }
 
         runnableFeatures.push("static");
+        runnableFeatures.push("serverAssets");
 
         if (this.options.middleware) {
             runnableFeatures.push("middleware");
@@ -375,7 +471,22 @@ class WebServer {
         if (this.options.access) {
             this.app.use(this.options.access);
         } else {
-            this.app.use(logger.connectLogger(logger.getLogger("http"), { level: "auto", }));
+            // The stock connectLogger writes the raw URL, which leaks tokens that
+            // travel in the query string. Log a redacted copy instead (N16).
+            const httpLogger = logger.getLogger("http");
+            this.app.use((req: Request, res: Response, next: NextFunction) => {
+                const startedAt = Date.now();
+                res.on("finish", () => {
+                    httpLogger.info([
+                        res.statusCode,
+                        req.method,
+                        redactUrl(req.originalUrl || req.url),
+                        `${Date.now() - startedAt}ms`,
+                        req.ip,
+                    ].join(" "));
+                });
+                next();
+            });
         }
     }
 
@@ -398,12 +509,32 @@ class WebServer {
     }
 
     private setupHelmetFeature() {
+        const existingDirectives: any = this.options?.secureHeaderOptions?.contentSecurityPolicy?.directives || {};
+        const mergedDirectives: any = { ...existingDirectives };
+        const appendSources = (directive: string, extras: string[]) => {
+            const additions = (extras || []).filter(Boolean);
+            if (additions.length === 0) {
+                return;
+            }
+            const existing = mergedDirectives[directive];
+            const base = Array.isArray(existing)
+                ? existing
+                : (typeof existing === "string" ? [existing] : ["'self'"]);
+            mergedDirectives[directive] = Array.from(new Set([...base, ...additions]));
+        };
+        // Runtime remotes extend the policy without the project hand-listing
+        // every remote origin in secureHeaderOptions.
+        appendSources("styleSrc", this.cspSources.style);
+        appendSources("connectSrc", this.cspSources.connect);
+        appendSources("fontSrc", this.cspSources.font);
+        appendSources("imgSrc", this.cspSources.style);
+
         const options = {
             ...this.options?.secureHeaderOptions,
             contentSecurityPolicy: {
                 ...this.options.secureHeaderOptions?.contentSecurityPolicy,
                 directives: {
-                    ...this.options.secureHeaderOptions?.contentSecurityPolicy?.directives,
+                    ...mergedDirectives,
                     scriptSrc: [
                         "'self'",
                         (req, res) => {
@@ -416,7 +547,7 @@ class WebServer {
                             res.locals.csDataNonce = csDataNonce;
                             return `'nonce-${res.locals.csDataNonce}'`;
                         },
-                    ].concat(this.options.secureHeaderOptions?.contentSecurityPolicy?.directives?.scriptSrc || []),
+                    ].concat(existingDirectives?.scriptSrc || [], this.cspSources.script),
                 },
             }
         };
@@ -424,7 +555,17 @@ class WebServer {
     }
 
     private setupCompressFeature() {
-        this.app.use(Compression());
+        this.app.use(Compression({
+            filter: (req, res) => {
+                // Streaming responses must not be buffered by gzip.
+                if (req.query.__stream === "1" || res.getHeader("X-No-Compress")) {
+                    return false;
+                }
+                return typeof Compression.filter === "function"
+                    ? Compression.filter(req, res)
+                    : true;
+            },
+        } as any));
     }
 
     private setupCookieParserFeature() {
@@ -434,7 +575,7 @@ class WebServer {
     private changeProxyReqReferer(proxyReq: Http.ClientRequest, req: Express.Request, res: Express.Response) {
         const ref = req.get("Referer");
         if (ref) {
-            const refererURL = new URL(req.header("Referer"));
+            const refererURL = new URL(req.header("Referer") as string);
             const hostStr = proxyReq.getHeader("Host") as string;
             refererURL.host = hostStr;
             if (hostStr.indexOf(":") === -1) {
@@ -570,7 +711,7 @@ class WebServer {
         this.options.static.forEach(staticOption => {
             staticOption.path.forEach(path => {
                 if (!checkPositivePath(path)) {
-                    const handler = Express.static(staticOption.directory, staticOption.staticOptions);
+                    const handler = Express.static(staticOption.directory, staticOption.staticOption);
                     this.app.use(
                         path,
                         (req, res, next) => {
@@ -580,6 +721,35 @@ class WebServer {
                 }
             });
         });
+    }
+
+    /**
+     * Server-to-server assets (remote server bundles + manifests).
+     *
+     * These must NOT live under the CDN-synced client directory: they contain
+     * server code and are fetched by another Node process, not by a browser.
+     * The mount is explicit, cross-origin friendly, and never cached by shared
+     * proxies.
+     */
+    private setupServerAssetsFeature() {
+        const option: IServerAssetsOption = this.options.serverAssets || {};
+        const mountPath = option.path || "/_mizar/remotes";
+        const directory = path.resolve(option.directory || "./server/remotes");
+        if (!fs.existsSync(directory)) {
+            log.debug("server assets directory not found, skip mount", directory);
+            return;
+        }
+        log.info("server assets", mountPath, "->", directory);
+        this.app.use(
+            mountPath,
+            (req: Request, res: Response, next: NextFunction) => {
+                res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+                res.setHeader("Access-Control-Allow-Origin", "*");
+                res.setHeader("Cache-Control", "no-cache");
+                next();
+            },
+            Express.static(directory, option.staticOption),
+        );
     }
 
     // private setupStaticServeIndexFeature() {

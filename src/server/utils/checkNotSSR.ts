@@ -1,3 +1,3 @@
 export default function(query: any): boolean {
-    return ('_notssr' in query);
+    return !!query && typeof query === "object" && "_notssr" in query;
 }
