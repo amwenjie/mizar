@@ -66,8 +66,9 @@ function getIndex(apps: IAppRouter[]): IOwnershipIndex {
  *     does not change how same/cross-SPA is decided;
  *   - the catch-all ("*" / notFound) never claims ownership;
  *   - the most specific pattern (longest) wins;
- *   - when no pattern matches, the first app with a catch-all renders the 404
- *     (otherwise PageRouter calls next() and the framework terminal 404 runs).
+ *   - when no pattern matches, only a catch-all app whose basePath contains the
+ *     URL renders the 404; otherwise PageRouter calls next() and the framework
+ *     terminal 404 runs.
  */
 export function selectApp(apps: IAppRouter[], pathname: string): IAppRouter | null {
     const index = getIndex(apps);
@@ -88,7 +89,16 @@ export function selectApp(apps: IAppRouter[], pathname: string): IAppRouter | nu
     if (best) {
         return best;
     }
-    return index.catchAllApps[0] || null;
+    // A catch-all only owns URLs inside its own basePath. Otherwise an unknown
+    // URL such as Chrome DevTools' /.well-known/... would be captured by an
+    // arbitrary "/admin" app and rendered through a basename router that cannot
+    // match it. No owner => PageRouter calls next() => terminal 404.
+    return index.catchAllApps.find(app => isWithinBase(cleanPath, app.basePath)) || null;
+}
+
+function isWithinBase(pathname: string, basePath: string): boolean {
+    const base = basePath === "/" ? "" : basePath.replace(/\/$/, "");
+    return !base || pathname === base || pathname.startsWith(`${base}/`);
 }
 
 function splitPath(pathname: string): { pathname: string } {

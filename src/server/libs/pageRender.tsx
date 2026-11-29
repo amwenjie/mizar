@@ -5,24 +5,24 @@ import path from "node:path";
 import { PassThrough, Transform } from "node:stream";
 import React, { Suspense } from "react";
 import ReactDomServer from "react-dom/server";
-import { Provider } from "react-redux";
 import type { RouteMatch } from "react-router-dom";
 import { StaticRouter } from "react-router-dom/server.js";
 import { loadingId } from "../../config/index.js";
 import { getReducerName as getLoadingReducerName } from "../../iso/components/Loading/index.js";
 import RouteContainer from "../../iso/components/RouteContainer/index.js";
 import type { IMizarBoot } from "../../iso/libs/boot.js";
+import { MizarStoreProvider } from "../../iso/libs/moduleScope.js";
 import { createRemoteCollector } from "../../iso/libs/remoteContext.js";
 import { getDataSignature } from "../../iso/libs/componentData.js";
 import { GLOBAL_DATA_SIGNATURE } from "../../iso/libs/globalState.js";
 import { getMatchedComponent } from "../../iso/libs/metaCollector.js";
 import { createPageStore } from "../../iso/libs/pageStore.js";
 import type { IMizarStoreController } from "../../iso/libs/storeController.js";
-import { fetchWithRequestObject } from "../../iso/fetch.js";
+import type { IDataTransport } from "../../iso/libs/dataTransport.js";
 import type { IAppRouter, IInitialRenderData, IMetaProps } from "../../interface.js";
 import getLogger from "../utils/logger.js";
-import checkNotSSR from "../utils/checkNotSSR.js";
 import getSSRInitialData from "../utils/getSSRInitialData.js";
+import { resolveRenderMode } from "../../iso/libs/renderMode.js";
 import getRequestUrl from "../utils/getRequestUrl.js";
 import state from "./state.js";
 import {
@@ -31,23 +31,38 @@ import {
     REMOTE_ASSETS_ENDPOINT,
     rewriteRemoteAssetUrls,
 } from "./remotesConfig.js";
-import { getRemoteConfig, getRemoteStatus } from "./remoteRegistry.js";
-import { createRemoteFetch } from "./remoteFetch.js";
+import { ensureRemotes, getRemoteConfig, getRemoteStatus } from "./remoteRegistry.js";
+import { createRemoteDataTransport } from "./remoteFetch.js";
+import { createServerLocalDataTransport } from "./localDataTransport.js";
 import { runWithExtractor } from "./extractorContext.js";
 
 const logger = getLogger().getLogger("server/libs/pageRender");
 
 const clientStatsFile = path.resolve("./loadable-stats.json");
-if (!fs.existsSync(clientStatsFile)) {
-    throw new Error("application couldn't deploy without ./loadable-stats.json");
-}
 
-let cachedStats: any = null;
-function getLoadableStats(): any {
-    if (!cachedStats) {
-        cachedStats = fs.readJSONSync(clientStatsFile);
+/**
+ * Loadable stats are optional. A pure MPA (no client entry) has no client
+ * build and therefore no stats file; SSR must still work. `null` means "no
+ * client assets", not a startup failure.
+ */
+let cachedStats: any | undefined;
+function getLoadableStats(): any | null {
+    if (cachedStats !== undefined) {
+        return cachedStats;
     }
-    return cachedStats;
+    try {
+        if (!fs.existsSync(clientStatsFile)) {
+            logger.warn("loadable-stats.json not found; rendering without client assets");
+            cachedStats = null;
+            return null;
+        }
+        cachedStats = fs.readJSONSync(clientStatsFile);
+        return cachedStats;
+    } catch (e) {
+        logger.warn("read loadable-stats.json failed; rendering without client assets", e);
+        cachedStats = null;
+        return null;
+    }
 }
 
 export const createScriptElement =
@@ -66,7 +81,7 @@ export const createStyleElement =
                 : <link href={url} type="text/css" rel="stylesheet" />)
             : url;
 
-export function getHtmlMeta(extractor: ChunkExtractor, baseMeta: IMetaProps = state.meta): IMetaProps {
+export function getHtmlMeta(extractor: ChunkExtractor | null, baseMeta: IMetaProps = state.meta): IMetaProps {
     const sourceMeta = baseMeta || {};
     const meta: IMetaProps = {
         ...sourceMeta,
@@ -75,17 +90,23 @@ export function getHtmlMeta(extractor: ChunkExtractor, baseMeta: IMetaProps = st
         links: [...(sourceMeta.links || [])],
         metas: [...(sourceMeta.metas || [])],
     };
-    let styleIndex = meta.styles.length;
-    let scriptIndex = meta.scripts.length;
-    let linkIndex = meta.links.length;
-    meta.styles = meta.styles
+    if (!extractor) {
+        return meta;
+    }
+    const sourceStyles = meta.styles || [];
+    const sourceScripts = meta.scripts || [];
+    const sourceLinks = meta.links || [];
+    let styleIndex = sourceStyles.length;
+    let scriptIndex = sourceScripts.length;
+    let linkIndex = sourceLinks.length;
+    meta.styles = sourceStyles
         .map(createStyleElement)
         .concat(extractor.getStyleElements(() => {
             return {
                 key: "stl" + styleIndex++
             };
         }));
-    meta.scripts = meta.scripts
+    meta.scripts = sourceScripts
         .map(createScriptElement)
         .concat(
             extractor.getScriptElements(() => {
@@ -96,7 +117,7 @@ export function getHtmlMeta(extractor: ChunkExtractor, baseMeta: IMetaProps = st
                 };
             })
         );
-    meta.links = meta.links.concat(extractor.getLinkElements(
+    meta.links = sourceLinks.concat(extractor.getLinkElements(
         () => {
             return {
                 key: "lnk" + linkIndex++
@@ -146,17 +167,30 @@ function mergeUnavailable(
     extra: Record<string, { reason?: string; retryAfterMs?: number }> = {},
 ): Record<string, { reason?: string; retryAfterMs?: number }> {
     const result = { ...extra };
-    const now = Date.now();
     for (const item of getRemoteStatus()) {
         if (item.status === "ready" || result[item.name]) {
             continue;
         }
         result[item.name] = {
             reason: item.error,
-            retryAfterMs: Math.max(0, (item.nextRetryAt || 0) - now),
+            retryAfterMs: 0,
         };
     }
     return result;
+}
+
+/**
+ * Request-scoped remote convergence. Only failed remotes do network work, and
+ * only inside this req-res cycle: two attempts, then SSR fallback. There is no
+ * background timer; the next request is the next opportunity.
+ */
+const REQUEST_REMOTE_ATTEMPTS = 2;
+
+async function ensureRequestRemotes(notSSR: boolean): Promise<void> {
+    if (notSSR) {
+        return;
+    }
+    await ensureRemotes(undefined, { attempts: REQUEST_REMOTE_ATTEMPTS });
 }
 
 function getBootstrapData(
@@ -170,7 +204,9 @@ function getBootstrapData(
     page: { key: string; reducer: string } = { key: "", reducer: "" },
     loadedData: Record<string, string> = {},
 ): IMizarBoot {
-    const serverOnly = !!app && app.client === false;
+    // Minimum data: a no-hydrate document (entry-level or page-level
+    // server-only) must not carry remote asset tables or an endpoint.
+    const serverOnly = mode === "no-hydrate";
     const assets: IMizarBoot["remotes"]["assets"] = {};
     const orderedUsed = serverOnly ? [] : [...usedRemotes].sort();
     if (!serverOnly) {
@@ -188,13 +224,14 @@ function getBootstrapData(
             }
         }
     }
+    // Minimum data: a root-based single SPA no longer receives an internal app
+    // name or base "/". Only a non-root basePath needs a client URL view.
+    const bootApp = app && app.basePath && app.basePath !== "/"
+        ? { base: app.basePath }
+        : undefined;
     return {
         version: 1,
-        app: {
-            name: app ? app.name : "",
-            base: app ? app.basePath : "/",
-        },
-        route,
+        ...(bootApp ? { app: bootApp } : {}),
         page,
         render: { mode, remoteCss, loadedData },
         state: initialState || {},
@@ -223,14 +260,20 @@ function getAutoFontSizeFn(calcRootFontSize) {
     if (typeof calcRootFontSize === "number") {
         afsFn = ['(function () {',
             'var debc;',
+            'var styleElement;',
+            'var scriptNonce = (document.currentScript && document.currentScript.nonce) || "";',
             'function setRootFontSize() {',
             'var rootElement = document.documentElement;',
-            'var styleElement = document.createElement("style");',
             'var dpr = Number(window.devicePixelRatio.toFixed(5)) || 1;',
             'var rootFontSize = rootElement.clientWidth / ',
             calcRootFontSize / 100,
             ';rootElement.setAttribute("data-dpr", dpr.toString());',
-            'rootElement.style.fontSize = rootFontSize + "px";',
+            'if (!styleElement) {',
+            'styleElement = document.createElement("style");',
+            'if (scriptNonce) { styleElement.setAttribute("nonce", scriptNonce); }',
+            '(document.head || rootElement).appendChild(styleElement);',
+            '}',
+            'styleElement.textContent = "html{font-size:" + rootFontSize + "px}";',
             '}setRootFontSize();',
             'window.addEventListener("resize", function () { clearTimeout(debc); debc = setTimeout(setRootFontSize, 500); });',
             '}());'
@@ -299,27 +342,55 @@ function getHtmlJSX(props) {
         {getHeadJSX({ meta, resLocals })}
         <body>
             <div id="app" dangerouslySetInnerHTML={{ __html: appHtml }}></div>
-            {getStoreScriptJSX(boot, resLocals)}
+            {/* Minimum data / security: a server-only document must not
+                serialize its Redux state to the browser. */}
+            {boot && boot.render.mode !== "no-hydrate" ? getStoreScriptJSX(boot, resLocals) : null}
             {scripts}
         </body>
     </html>);
 }
 
-function createExtractor(app: IAppRouter, serverOnly: boolean): ChunkExtractor {
+function createExtractor(app: IAppRouter, serverOnly: boolean): ChunkExtractor | null {
+    if (serverOnly) {
+        return null;
+    }
+    const stats = getLoadableStats();
+    if (!stats) {
+        return null;
+    }
     return new ChunkExtractor({
-        stats: getLoadableStats(),
-        entrypoints: serverOnly ? [] : [app.entry],
+        stats,
+        entrypoints: [app.entry],
     });
 }
 
+/**
+ * A hydrate page without a client extractor has no assets to hydrate. Falling
+ * back to no-hydrate keeps a pure MPA / legacy flat-routes build usable and
+ * avoids serializing a boot payload that no client will consume.
+ */
+function resolveBootMode(
+    serverOnly: boolean,
+    notSSR: boolean,
+    extractor: ChunkExtractor | null,
+): IMizarBoot["render"]["mode"] {
+    if (serverOnly) {
+        return "no-hydrate";
+    }
+    if (notSSR) {
+        return "csr";
+    }
+    return extractor ? "hydrate" : "no-hydrate";
+}
+
 function renderAppTree(
-    extractor: ChunkExtractor,
+    extractor: ChunkExtractor | null,
     app: IAppRouter,
     store: any,
     req: Request,
 ) {
-    return extractor.collectChunks(
-        <Provider store={store}>
+    const tree = (
+        <MizarStoreProvider store={store}>
             <StaticRouter
                 location={getRequestUrl(req)}
                 basename={app.basePath === "/" ? undefined : app.basePath}
@@ -328,8 +399,9 @@ function renderAppTree(
                     <RouteContainer pageRouter={app.pageRouter} />
                 </Suspense>
             </StaticRouter>
-        </Provider>
+        </MizarStoreProvider>
     );
+    return extractor ? extractor.collectChunks(tree) : tree;
 }
 
 function withTimeout<T>(promise: Promise<T>, timeout: number, label: string): Promise<T> {
@@ -363,6 +435,7 @@ function createComponentDataReader(
     store: any,
     controller: IMizarStoreController,
     preloadData: Record<string, any>,
+    localTransport: IDataTransport,
 ) {
     const cache = new Map<string, {
         status: "pending" | "ready" | "error";
@@ -413,14 +486,18 @@ function createComponentDataReader(
         if (!entry) {
             controller.streamSuspended = true;
             const remoteConfig = owner ? getRemoteConfig(owner) : undefined;
-            const initFetch = owner
-                ? createRemoteFetch(req, owner)
-                : fetchWithRequestObject(req);
-            let task = Promise.resolve().then(() => component.getInitialData(initFetch, {
-                params,
-                query,
-                body,
-            }));
+            const remoteTransport = owner ? createRemoteDataTransport(req, owner) : null;
+            const transport = remoteTransport || localTransport;
+            let task = Promise.resolve().then(() => {
+                if (owner && !remoteTransport) {
+                    throw new Error(`remote ${owner} has no apiBase/data transport`);
+                }
+                return component.getInitialData(transport.request.bind(transport), {
+                    params,
+                    query,
+                    body,
+                });
+            });
             if (owner && remoteConfig && remoteConfig.dataTimeout) {
                 task = withTimeout(task, remoteConfig.dataTimeout, `remote ${owner} getInitialData`);
             }
@@ -431,7 +508,8 @@ function createComponentDataReader(
                     try {
                         serialized = JSON.stringify(data);
                     } catch (e) {
-                        throw new Error(`remote ${owner} data is not JSON serializable: ${e.message}`);
+                        const message = e instanceof Error ? e.message : String(e);
+                        throw new Error(`remote ${owner} data is not JSON serializable: ${message}`);
                     }
                     if (serialized.length > remoteConfig.maxDataSize) {
                         throw new Error(`remote ${owner} data exceeds ${remoteConfig.maxDataSize} bytes`);
@@ -507,7 +585,7 @@ function renderToBufferedString(jsx: React.ReactElement): Promise<string> {
 }
 
 function appendRemoteStyles(meta: IMetaProps, app: IAppRouter, hrefs: string[]): IMetaProps {
-    if (app.client === false || hrefs.length === 0) {
+    if (app.render === "server" || hrefs.length === 0) {
         return meta;
     }
     const existing = meta.styles || [];
@@ -567,8 +645,9 @@ export async function getResponsePage(
     matchedRoute: RouteMatch,
     pageKey = "",
 ): Promise<string> {
-    const serverOnly = app.client === false;
-    const notSSR = serverOnly ? false : (!app.ssr || checkNotSSR(req.query || {}));
+    const renderMode = resolveRenderMode(app, matchedRoute.route as any, req.query || {});
+    const serverOnly = renderMode === "server";
+    const notSSR = renderMode === "csr";
     let appHtml = "";
     let preloadData: any = {};
     let pageReducerName = "";
@@ -577,13 +656,21 @@ export async function getResponsePage(
     const collector = createRemoteCollector();
     let controller: IMizarStoreController | null = null;
 
+    await ensureRequestRemotes(notSSR);
+
     if (notSSR) {
         logger.info("app 为 CSR 或请求携带 _notssr 标志，跳过服务端首屏数据获取.");
     } else {
         if (!matchedPageCom) {
             throw new Error("matched page component is empty");
         }
-        const initialData: IInitialRenderData = await getSSRInitialData(matchedPageCom, req, pageKey);
+        const localTransport = createServerLocalDataTransport(req);
+        const initialData: IInitialRenderData = await getSSRInitialData(
+            matchedPageCom,
+            req,
+            pageKey,
+            localTransport,
+        );
         preloadData = initialData.preloadData;
         pageReducerName = initialData.pageReducerName;
         preloadData[getLoadingReducerName(loadingId)] = app.meta.loading;
@@ -599,7 +686,13 @@ export async function getResponsePage(
         });
         const store = created.store;
         controller = created.controller;
-        const reader = createComponentDataReader(req, store, controller, preloadData);
+        const reader = createComponentDataReader(
+            req,
+            store,
+            controller,
+            preloadData,
+            localTransport,
+        );
         controller.setRemoteRuntime({
             readData: reader.read,
             remoteCollector: collector,
@@ -607,7 +700,7 @@ export async function getResponsePage(
             getRemoteCss: (moduleId: string) => getRemoteCssLinks([moduleId]),
             markRemoteUnavailable: (name: string, reason?: string) => {
                 if (name && !controller!.unavailable[name]) {
-                    controller!.unavailable[name] = { reason, retryAfterMs: 5000 };
+                    controller!.unavailable[name] = { reason, retryAfterMs: 0 };
                 }
             },
         });
@@ -631,7 +724,7 @@ export async function getResponsePage(
         };
     }
     const usedRemotes = collector.list();
-    const mode: IMizarBoot["render"]["mode"] = serverOnly ? "no-hydrate" : (notSSR ? "csr" : "hydrate");
+    const mode = resolveBootMode(serverOnly, notSSR, extractor);
     const remoteCss: IMizarBoot["render"]["remoteCss"] = notSSR || serverOnly ? "none" : "head";
     if (!notSSR && !serverOnly) {
         meta = appendRemoteStyles(meta, app, getRemoteCssLinks(usedRemotes));
@@ -668,8 +761,9 @@ export async function streamResponsePage(
     matchedRoute: RouteMatch,
     pageKey = "",
 ): Promise<void> {
-    const serverOnly = app.client === false;
-    const notSSR = serverOnly ? false : (!app.ssr || checkNotSSR(req.query || {}));
+    const renderMode = resolveRenderMode(app, matchedRoute.route as any, req.query || {});
+    const serverOnly = renderMode === "server";
+    const notSSR = renderMode === "csr";
     const matchedPageCom = getMatchedComponent(matchedRoute);
     if (notSSR || !matchedPageCom) {
         const html = await getResponsePage(req, res, app, matchedRoute, pageKey);
@@ -679,7 +773,14 @@ export async function streamResponsePage(
 
     const extractor = createExtractor(app, serverOnly);
     const collector = createRemoteCollector();
-    const initialData: IInitialRenderData = await getSSRInitialData(matchedPageCom, req, pageKey);
+    await ensureRequestRemotes(notSSR);
+    const localTransport = createServerLocalDataTransport(req);
+    const initialData: IInitialRenderData = await getSSRInitialData(
+        matchedPageCom,
+        req,
+        pageKey,
+        localTransport,
+    );
     const preloadData = initialData.preloadData;
     const pageReducerName = initialData.pageReducerName;
     preloadData[getLoadingReducerName(loadingId)] = app.meta.loading;
@@ -695,7 +796,13 @@ export async function streamResponsePage(
     });
     const store = created.store;
     const controller = created.controller;
-    const reader = createComponentDataReader(req, store, controller, preloadData);
+    const reader = createComponentDataReader(
+        req,
+        store,
+        controller,
+        preloadData,
+        localTransport,
+    );
     controller.setRemoteRuntime({
         readData: reader.read,
         remoteCollector: collector,
@@ -703,7 +810,7 @@ export async function streamResponsePage(
         getRemoteCss: (moduleId: string) => getRemoteCssLinks([moduleId]),
         markRemoteUnavailable: (name: string, reason?: string) => {
             if (name && !controller.unavailable[name]) {
-                controller.unavailable[name] = { reason, retryAfterMs: 5000 };
+                controller.unavailable[name] = { reason, retryAfterMs: 0 };
             }
         },
     });
@@ -762,7 +869,7 @@ export async function streamResponsePage(
                 const boot = getBootstrapData(
                     preloadData,
                     app,
-                    "hydrate",
+                    resolveBootMode(serverOnly, notSSR, extractor),
                     "inline",
                     usedRemotes,
                     getRequestUrl(req),
@@ -772,7 +879,7 @@ export async function streamResponsePage(
                 );
                 res.write("</div>");
                 res.write(rewriteRemoteAssetUrls(ReactDomServer.renderToStaticMarkup(<>
-                    {getStoreScriptJSX(boot, res.locals || {})}
+                    {boot.render.mode !== "no-hydrate" ? getStoreScriptJSX(boot, res.locals || {}) : null}
                     {lateStyles}
                     {lateLinks}
                     {scripts}
@@ -878,6 +985,9 @@ export async function streamResponsePage(
                             logger.error("streaming asset rewrite error", error);
                             writeTail();
                         });
+                        if (!stream) {
+                            throw new Error("streaming SSR stream is not initialized");
+                        }
                         stream.pipe(pass);
                     } catch (e) {
                         logger.error("streaming shell error", e);

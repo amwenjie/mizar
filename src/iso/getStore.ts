@@ -25,7 +25,7 @@ export function getStore() {
     }
     const page = getBootPage();
     const { store: clientStore, controller } = createPageStore({
-        appId: boot.app ? boot.app.name : "",
+        appId: boot.app && boot.app.name ? boot.app.name : "",
         pageKey: page.key,
         pageReducer: page.reducer,
         preloadedState: takeBootState(),

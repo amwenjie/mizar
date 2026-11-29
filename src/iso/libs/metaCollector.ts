@@ -1,7 +1,7 @@
 import React from "react";
 import type { Params, RouteMatch } from "react-router-dom";
 import type { IInitialRenderData, IMatchedRouteCom, IPageRouter } from "../../interface.js";
-import { fetchWithRequestObject } from "../fetch.js";
+import type { IDataTransport } from "./dataTransport.js";
 import getLogger from "../utils/logger.js";
 import {
     findReducerEntries,
@@ -43,6 +43,7 @@ export async function getInitialData(
     matchedPageCom: IMatchedRouteCom,
     request: any,
     pageKey = "",
+    transport?: IDataTransport,
 ): Promise<IInitialRenderData> {
     if (!matchedPageCom || !matchedPageCom.element) {
         return {
@@ -52,22 +53,29 @@ export async function getInitialData(
         };
     }
     const component: any = matchedPageCom.element;
-    // A loadable page must be preloaded before lookup: its module evaluation is
-    // what calls connect() and registers the reducer.
+    // A loadable page must be resolved before lookup: its module evaluation is
+    // what calls defineStateful() and registers the reducer. Use the resolved module
+    // as the identity target so the page no longer depends on route.name
+    // matching its reducer id.
+    let targetComponent: any = component;
     if (component && component.type) {
         const loadFn = typeof component.type.load === "function"
             ? component.type.load
             : (typeof component.type.preload === "function" ? component.type.preload : null);
         if (loadFn) {
             try {
-                await loadFn.call(component.type);
+                const loaded = await loadFn.call(component.type);
+                const resolved = loaded && (loaded.default || loaded);
+                if (resolved) {
+                    targetComponent = resolved;
+                }
             } catch (e) {
                 logger.warn("loadable page preload failed: ", e);
             }
         }
     }
     const { preloadData, pageReducerName } = await collectPreloadData(
-        component,
+        targetComponent,
         request,
         {
             body: request.body || {},
@@ -77,20 +85,32 @@ export async function getInitialData(
         matchedPageCom.pageComName,
         pageKey,
         true,
+        transport,
     );
     return {
         preloadData,
         pageReducerName,
-        pageComName: matchedPageCom.pageComName,
+        pageComName: matchedPageCom.pageComName || "",
     };
 }
 
-async function getSinglePreloadData(entry: IReducerEntry, request, options): Promise<any> {
+async function getSinglePreloadData(
+    entry: IReducerEntry,
+    request,
+    options,
+    transport?: IDataTransport,
+): Promise<any> {
     let initialData = {};
     if (entry.component && typeof entry.component.getInitialData === "function") {
+        if (!transport) {
+            throw new Error(
+                "[mizar] getInitialData requires a DataTransport; "
+                + "pass it from the server/client boundary.",
+            );
+        }
         try {
             initialData = await entry.component.getInitialData(
-                fetchWithRequestObject(request),
+                transport.request.bind(transport),
                 options,
             );
         } catch (e) {
@@ -114,6 +134,7 @@ async function collectPreloadData(
     targetName?: string,
     pageKey = "",
     isPageEntry = false,
+    transport?: IDataTransport,
 ): Promise<{ preloadData: Record<string, any>; pageReducerName: string }> {
     const preloadData: Record<string, any> = {};
     const matchedEntries = findReducerEntries(targetComponent, targetName);
@@ -129,7 +150,7 @@ async function collectPreloadData(
         const key = isPageEntry && entry === primary
             ? entry.id
             : (pageKey ? `${pageKey}.${entry.id}` : entry.id);
-        preloadData[key] = await getSinglePreloadData(entry, request, options);
+        preloadData[key] = await getSinglePreloadData(entry, request, options, transport);
         if (entry.subComponents) {
             for (const subComponent of entry.subComponents) {
                 const nested = await collectPreloadData(
@@ -139,6 +160,7 @@ async function collectPreloadData(
                     undefined,
                     pageKey,
                     false,
+                    transport,
                 );
                 Object.assign(preloadData, nested.preloadData);
             }

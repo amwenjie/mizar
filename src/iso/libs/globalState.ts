@@ -7,7 +7,7 @@
  * every page that renders it.
  *
  * The reserved prefix keeps global slices out of the page namespace without
- * requiring apps.json / SPA names. Remote globals include the owner, e.g.
+ * requiring Entry names. Remote globals include the owner, e.g.
  * `__global.micro_1.CartIcon`.
  */
 export const GLOBAL_SLICE_PREFIX = "__global.";

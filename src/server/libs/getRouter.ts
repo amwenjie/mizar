@@ -1,4 +1,10 @@
-import { IAppDefinition, IAppRouter, IGetMetaFn, IMetaProps } from "../../interface.js";
+import {
+    IAppRouter,
+    IEntryDescriptor,
+    IServerBootstrapOptions,
+    IGetMetaFn,
+    IMetaProps,
+} from "../../interface.js";
 import getLogger from "./../utils/logger.js";
 import { getPublicPath } from "../utils/getConfig.js";
 import handleMeta from "./handleMeta.js";
@@ -8,68 +14,103 @@ import { assertNoRouteConflicts } from "./router/routeConflicts.js";
 import { flattenFullPatterns, normalizeBasePath } from "./router/routePaths.js";
 import getApis from "../utils/getApis.js"
 import state from "./state.js";
-import { mergeAppDefinition } from "./appsConfig.js";
 import remoteAssetsController from "./remoteAssetsController.js";
+import { renderModeFromFlags } from "../../iso/libs/renderMode.js";
 
 const logger = getLogger().getLogger("server/getRouter");
 
+function asEntryList(input: any): IEntryDescriptor[] | null {
+    if (!input) {
+        return null;
+    }
+    if (!Array.isArray(input) && Array.isArray(input.routes)) {
+        return [input as IEntryDescriptor];
+    }
+    if (Array.isArray(input)
+        && input.length > 0
+        && input.every((item: any) => item && Array.isArray(item.routes))) {
+        return input as IEntryDescriptor[];
+    }
+    return null;
+}
+
 /**
- * Build the app table. Apps declare their name, client entry, optional basePath
- * (a URL prefix such as "/admin") and routes. Full page URLs are
- * basePath + route path, and ownership is resolved by matching those full
- * patterns (see router/selectApp.ts) — the prefix alone is never the criterion.
+ * Build the site page graph from Entry descriptors only.
+ *
+ *   bootstrap(server)([spa1Entry, spa2Entry], meta, { serverRoutes })
+ *
+ * There is no app table, no flat-routes signature and no implicit "default"
+ * entry. A single SPA / MPA is a single Entry (or a Server-entry).
  */
 export function getPageRouter(
-    pageRouterOrApps: any,
+    entryInput: IEntryDescriptor | IEntryDescriptor[],
     getMeta?: IGetMetaFn | IMetaProps,
+    options: IServerBootstrapOptions = {},
 ): any {
+    const entries = asEntryList(entryInput);
+    if (!entries || entries.length === 0) {
+        throw new Error(
+            "[mizar] bootstrap(server) expects defineEntry(...) or an array of Entry descriptors; "
+            + "flat routes and { name, router } app tables were removed in v3.",
+        );
+    }
     const publicPath = getPublicPath();
-    const isApps = Array.isArray(pageRouterOrApps)
-        && pageRouterOrApps.length > 0
-        && pageRouterOrApps.every((item: any) => item && Array.isArray(item.router));
-
-    let apps: IAppRouter[];
-    if (isApps) {
-        apps = (pageRouterOrApps as IAppDefinition[])
-            .map((rawApp) => mergeAppDefinition(rawApp))
-            .map((app) => ({
-                name: app.name,
-                basePath: normalizeBasePath(app.basePath),
-                entry: app.entry || app.name,
-                ssr: app.ssr !== false,
-                client: app.client !== false,
-                hidden: app.hidden === true,
-                pageRouter: app.router,
-                // Precompiled once: ownership checks run on every request.
-                fullPatterns: flattenFullPatterns(app.router, normalizeBasePath(app.basePath)),
-                meta: {
-                    ...handleMeta(publicPath, app.meta ?? getMeta),
-                },
-            }));
-    } else {
-        // Backward compatibility: a single SPA keeps the old signature
-        // bootstrap(server)(pageRouter, meta) and the historical "index" entry.
-        apps = [{
-            name: "default",
+    const allowRequestOverride = options.renderOverride === true;
+    const apps: IAppRouter[] = entries.map((entry, index) => {
+        const fallback = entries.length === 1 ? "index" : `entry-${index}`;
+        const name = entry.id || entry.name || fallback;
+        const render = renderModeFromFlags(entry);
+        const basePath = normalizeBasePath(entry.basePath);
+        const routes = entry.routes || [];
+        const entryName = entry.id || entry.name || fallback;
+        if (render !== "server" && !entry.id && !entry.name) {
+            logger.warn(
+                "entry has no build id; client asset entry falls back to",
+                entryName,
+                "— alcor should inject the entry id from src/isomorphic/<entry>.ts(x)",
+            );
+        }
+        return {
+            name,
+            basePath,
+            entry: entryName,
+            cacheControl: entry.cacheControl,
+            render,
+            allowRequestOverride,
+            pageRouter: routes,
+            // Precompiled once: ownership checks run on every request.
+            fullPatterns: flattenFullPatterns(routes, basePath),
+            meta: {
+                ...handleMeta(publicPath, entry.meta ?? getMeta),
+            },
+        };
+    });
+    // Server-only routes live in the server route graph only. They are never
+    // imported by a client entry, so their page components cannot enter the
+    // client bundle. This is the security boundary, not a runtime filter.
+    const serverRoutes = Array.isArray(options.serverRoutes) ? options.serverRoutes : [];
+    if (serverRoutes.length > 0) {
+        apps.push({
+            name: "__server__",
             basePath: "/",
-            entry: "index",
-            ssr: true,
-            client: true,
-            hidden: false,
-            pageRouter: pageRouterOrApps,
-            fullPatterns: flattenFullPatterns(pageRouterOrApps, "/"),
+            entry: "",
+            render: "server",
+            allowRequestOverride: false,
+            pageRouter: serverRoutes,
+            fullPatterns: flattenFullPatterns(serverRoutes, "/"),
             meta: {
                 ...handleMeta(publicPath, getMeta),
             },
-        }];
+        });
     }
+
     // A multi-SPA deploy is one website: page URLs are one namespace, so the same
     // URL must not be served by two SPAs. Fail fast with the conflicting paths.
     assertNoRouteConflicts(apps);
     logger.info("apps: ", apps.map(app => ({
         name: app.name,
         entry: app.entry,
-        ssr: app.ssr,
+        render: app.render,
         routes: (app.pageRouter || []).map(route => route.path),
     })));
     return new PageRouter(apps);

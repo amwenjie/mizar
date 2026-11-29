@@ -22,11 +22,70 @@ export function normalizeBasePath(basePath = "/"): string {
 }
 
 export function isCatchAllRoute(route: any): boolean {
+    // Explicit route semantics only. A page named "NotFound" with a concrete
+    // path is a normal page; `name` must never change routing/status behavior.
     return !!route && (
         route.path === "*"
         || route.notFound === true
-        || route.name === "NotFound"
     );
+}
+
+/**
+ * Browser route table: server-only pages are not registered on the client.
+ * A navigation to such a URL therefore falls through to a full document
+ * request, which is exactly the intended server-only behavior.
+ */
+export function filterClientRoutes(routes: IPageRouter[], parentServerOnly = false): IPageRouter[] {
+    const result: IPageRouter[] = [];
+    for (const route of (routes || []) as IPageRouter[]) {
+        if (!route) {
+            continue;
+        }
+        if (parentServerOnly || route.render === "server") {
+            continue;
+        }
+        let next: IPageRouter = route;
+        if (Array.isArray(route.children)) {
+            const children = filterClientRoutes(route.children, false);
+            if (children.length === 0 && !route.element) {
+                continue;
+            }
+            if (children.length !== route.children.length) {
+                next = { ...(route as any), children } as IPageRouter;
+            }
+        }
+        result.push(next);
+    }
+    return result;
+}
+
+/**
+ * The two URL views of one request (docs/框架设计宪法.md §5):
+ *   - externalBase: reverse-proxy prefix visible to the browser;
+ *   - basePath:     the entry's route prefix, present on both sides;
+ *   - path:         the app-relative route path.
+ */
+export interface IUrlView {
+    externalBase: string;
+    basePath: string;
+    path: string;
+}
+
+export function createUrlView(input: {
+    pathname: string;
+    externalBase?: string;
+    basePath?: string;
+}): IUrlView {
+    const externalBase = normalizeBasePath(input.externalBase || "/");
+    const basePath = normalizeBasePath(input.basePath || "/");
+    const pathname = input.pathname || "/";
+    const withoutExternal = stripPrefix(pathname, externalBase);
+    const path = stripBase(withoutExternal, basePath) || "/";
+    return {
+        externalBase,
+        basePath,
+        path: path.startsWith("/") ? path : `/${path}`,
+    };
 }
 
 /** Join a URL prefix with a child path; "/" stays idempotent. */

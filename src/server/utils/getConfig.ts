@@ -7,7 +7,7 @@ declare const IS_DEBUG_MODE;
 
 const logger = getLogger();
 const log = logger.getLogger("server/utils/getConfig");
-let appConfJSON = null;
+let appConfJSON: IAppConf | null = null;
 
 export function getPublicPath(): string {
     if (publicPath === "") {
@@ -31,10 +31,10 @@ export function getAppConf(): IAppConf {
             appConfJSON = fs.readJSONSync("./config/app.json");
         } catch (e) {
             log.error(e);
-            appConfJSON = {};
+            appConfJSON = {} as IAppConf;
         }
     }
-    return appConfJSON;
+    return appConfJSON || ({} as IAppConf);
 }
 
 export function getAssetsPathPrefix(): string {

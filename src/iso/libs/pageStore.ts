@@ -242,7 +242,7 @@ export function createPageStore(options: ICreatePageStoreOptions): {
     const controller = createController(options);
     controller.setCompose(() => composeStore(controller));
 
-    for (const entry of listReducerEntries(options.appId)) {
+    for (const entry of listReducerEntries()) {
         if (entry.id.startsWith("__") || controller.baseReducers.has(entry.id)) {
             continue;
         }

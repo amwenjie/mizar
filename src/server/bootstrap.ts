@@ -6,7 +6,13 @@ import { getRemoteExposeComponent } from "./libs/remoteRegistry.js";
 import createNotFoundRouter from "./libs/router/notFoundRouter.js";
 import { assertNoReducerConflicts } from "../iso/libs/metaCollector.js";
 import { registerRemoteComponent } from "../iso/libs/remoteLoaders.js";
-import type { IAppDefinition, IPageRouter, IGetMetaFn, IMetaProps } from "../interface.js";
+import type {
+    IEntryDescriptor,
+    IPageRouter,
+    IServerBootstrapOptions,
+    IGetMetaFn,
+    IMetaProps,
+} from "../interface.js";
 
 const logger = getLogger().getLogger("server/boostrap");
 
@@ -33,7 +39,11 @@ function registerServerRemoteComponents(loaded: Awaited<ReturnType<typeof loadRe
 }
 
 export function bootstrap(server: WebServer = new WebServer()) {
-    return async function (pageRouter: IPageRouter[] | IAppDefinition[], getMeta?: IGetMetaFn | IMetaProps): Promise<WebServer | undefined> {
+    return async function (
+        pageRouter: IEntryDescriptor | IEntryDescriptor[],
+        getMeta?: IGetMetaFn | IMetaProps,
+        options: IServerBootstrapOptions = {},
+    ): Promise<WebServer | undefined> {
         try {
             // All app routers have been imported by the server entry before this
             // call, so duplicate reducer names are detectable here.
@@ -58,7 +68,14 @@ export function bootstrap(server: WebServer = new WebServer()) {
                 server.useRouter(apiRouter.getRouter());
             }
 
-            const pr = await getPageRouter(pageRouter, getMeta);
+            const renderOverride = options.renderOverride
+                ?? (server && typeof (server as any).isNotSSROptionEnabled === "function"
+                    ? (server as any).isNotSSROptionEnabled()
+                    : false);
+            const pr = await getPageRouter(pageRouter, getMeta, {
+                ...options,
+                renderOverride,
+            });
             server.useRouter(pr.getRouter());
             // Terminal 404: automatically appended after every page route. It
             // never enters an app's route table, so cross-SPA navigation and

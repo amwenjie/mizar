@@ -10,6 +10,14 @@ import { getCurrentExtractor } from "./extractorContext.js";
  * shim suspends on requireAsync() and registers its CLIENT chunk name with the
  * current ChunkExtractor. React's Suspense (buffered or streaming) resolves it.
  */
+/** Server alias for @loadable/component's browser hydration helper. */
+export function loadableReady(callback?: () => void): Promise<void> {
+    if (typeof callback === "function") {
+        callback();
+    }
+    return Promise.resolve();
+}
+
 export default function loadable(options: any) {
     if (!options || typeof options !== "object") {
         throw new Error("mizar server loadable: expected @loadable/component options");

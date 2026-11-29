@@ -1,43 +1,12 @@
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
-import vm from "node:vm";
-import * as ReactModule from "react";
-import * as ReactDomModule from "react-dom";
-import * as ReactDomClientModule from "react-dom/client";
-import * as ReactDomServerModule from "react-dom/server";
-import * as ReactJsxRuntime from "react/jsx-runtime";
-import * as ReactJsxDevRuntime from "react/jsx-dev-runtime";
-import * as ReactReduxModule from "react-redux";
-import * as ReduxModule from "redux";
-import * as ReactRouterModule from "react-router";
-import * as ReactRouterDomModule from "react-router-dom";
 import { registerRemoteComponent } from "../../iso/libs/remoteLoaders.js";
+import type { IRemoteDescriptor } from "../../iso/libs/remoteDescriptor.js";
 import getLogger from "../utils/logger.js";
+import { createHostShareScope, executeRemoteServerModule } from "./remoteSandbox.js";
 
 const logger = getLogger().getLogger("server/libs/remoteRegistry");
 const hostRequire = createRequire(import.meta.url);
-
-/**
- * Host module instances injected into a remote server bundle's `require`.
- *
- * React itself is CJS-only, but react-redux (and redux) ship separate ESM/CJS
- * entry points: `createRequire("react-redux")` would hand the remote a SECOND
- * module instance, hence a different ReactReduxContext than the host Provider.
- * Remote `connect()` would then never see the host store. Always reuse the
- * namespaces the host server bundle already imported.
- */
-const HOST_MODULES: Record<string, any> = {
-    "react": ReactModule,
-    "react-dom": ReactDomModule,
-    "react-dom/client": ReactDomClientModule,
-    "react-dom/server": ReactDomServerModule,
-    "react/jsx-runtime": ReactJsxRuntime,
-    "react/jsx-dev-runtime": ReactJsxDevRuntime,
-    "react-redux": ReactReduxModule,
-    "redux": ReduxModule,
-    "react-router": ReactRouterModule,
-    "react-router-dom": ReactRouterDomModule,
-};
 
 export interface IRemoteExposeAssets {
     js?: string[];
@@ -85,8 +54,6 @@ export interface IRemoteServerConfig {
     contractVersion?: string;
     /** Optional host allowlist; if set, the serverUrl hostname must match. */
     allowedHosts?: string[];
-    /** Background revalidation interval for a ready remote. Default 30000. */
-    revalidate?: number;
     /** Base URL for the remote's own data API; host-scoped fetch uses it. */
     apiBase?: string;
     /** Optional override; otherwise comes from the manifest. */
@@ -111,17 +78,13 @@ export interface IRemoteModule {
     loadMs?: number;
     /** Number of load attempts since process start. */
     attempts?: number;
-    /** Earliest time (ms) a known-offline remote is retried again. */
-    nextRetryAt?: number;
     /** Expose names reported by the remote bundle. */
     exposing?: string[];
+    /** Uniform browser/server contract for this remote. */
+    descriptor?: IRemoteDescriptor;
 }
 
-export interface IRemoteLoadOptions {
-    retry?: false | { attempts?: number; delayMs?: number };
-    /** Called after each retry round so the caller can refresh derived caches. */
-    onRetry?: (modules: IRemoteModule[]) => void;
-}
+
 
 // Keep the registry on globalThis: server index and server/apis are separate
 // bundles, but they must share the same remote modules.
@@ -165,7 +128,9 @@ function getManifestUrl(config: IRemoteServerConfig): string | null {
 
 async function fetchManifest(config: IRemoteServerConfig, timeout: number): Promise<IRemoteManifest | undefined> {
     if (config.manifestEnabled === false) {
-        return undefined;
+        // A pre-resolved manifest may still be supplied by config; only network
+        // fetching is disabled.
+        return config.manifest;
     }
     const url = getManifestUrl(config);
     if (!url) {
@@ -181,7 +146,7 @@ async function fetchManifest(config: IRemoteServerConfig, timeout: number): Prom
         logger.debug("remote manifest loaded", config.name, url);
         return manifest as IRemoteManifest;
     } catch (e) {
-        logger.debug("remote manifest skipped", config.name, url, e.message);
+        logger.debug("remote manifest skipped", config.name, url, e instanceof Error ? e.message : String(e));
         return config.manifest;
     }
 }
@@ -224,13 +189,106 @@ function validatePeerVersions(name: string, remote: any): void {
     }
 }
 
-function createRestrictedRequire(name: string) {
-    return (id: string) => {
-        const hostModule = HOST_MODULES[id];
-        if (!hostModule) {
-            throw new Error(`remote ${name} server entry cannot require "${id}"`);
+/**
+ * Resolve a standard container protocol (init/get) into the internal expose
+ * object. The legacy CJS factory is handled separately by the caller.
+ */
+async function resolveRemoteContainer(
+    container: any,
+    exposeNames: string[],
+    name: string,
+): Promise<any> {
+    if (typeof container.init === "function") {
+        try {
+            await container.init(createHostShareScope());
+        } catch (e) {
+            const message = e instanceof Error ? e.message : String(e);
+            if (!/already initialized/i.test(message)) {
+                throw e;
+            }
         }
-        return hostModule;
+    }
+    if (typeof container.get !== "function") {
+        throw new Error(`remote ${name} server container has no get() protocol`);
+    }
+    const remote: any = {
+        __contractVersion: container.__contractVersion,
+        __peerVersions: container.__peerVersions,
+    };
+    for (const expose of exposeNames) {
+        let factoryOrModule: any;
+        try {
+            factoryOrModule = await container.get(`./${expose}`);
+        } catch (e) {
+            // Some containers expose names without the "./" prefix.
+            factoryOrModule = await container.get(expose);
+        }
+        const moduleValue = typeof factoryOrModule === "function"
+            ? factoryOrModule()
+            : factoryOrModule;
+        let component: any;
+        let getInitialData: any;
+        if (moduleValue && typeof moduleValue === "object" && "Component" in moduleValue) {
+            // mizar's generated container expose: { Component, getInitialData }.
+            component = moduleValue.Component;
+            getInitialData = moduleValue.getInitialData;
+        } else {
+            // Standard MF module namespace: { default: Component }.
+            component = moduleValue && moduleValue.default !== undefined
+                ? moduleValue.default
+                : moduleValue;
+            getInitialData = (moduleValue && moduleValue.getInitialData)
+                || (component && component.getInitialData);
+        }
+        remote[expose] = {
+            Component: component,
+            getInitialData,
+        };
+    }
+    return remote;
+}
+
+function createRemoteDescriptor(
+    config: IRemoteServerConfig,
+    manifest: IRemoteManifest | undefined,
+    remote: any,
+    serverUrl: string,
+    network: string[],
+): IRemoteDescriptor {
+    const exposeNames = new Set<string>([
+        ...Object.keys(manifest?.client?.exposes || {}),
+        ...Object.keys(remote || {}).filter(key => !key.startsWith("__")),
+    ]);
+    const exposes: IRemoteDescriptor["exposes"] = {};
+    for (const expose of exposeNames) {
+        const assets = manifest?.client?.exposes?.[expose];
+        exposes[expose] = {
+            moduleId: `${config.name}/${expose}`,
+            client: {
+                entry: config.browserEntry,
+                js: assets?.js,
+                css: assets?.css,
+            },
+            server: {
+                entry: serverUrl,
+                integrity: manifest?.server?.checksum || config.checksum,
+            },
+        };
+    }
+    return {
+        name: config.name,
+        origin: config.browserBase || "",
+        exposes,
+        capabilities: {
+            // Empty modules = framework host-module allowlist.
+            modules: [],
+            network,
+            cookies: "origin",
+        },
+        contract: {
+            version: config.contractVersion || manifest?.contractVersion || "1.0.0",
+            peer: manifest?.peerVersions,
+        },
     };
 }
 
@@ -284,31 +342,36 @@ export async function loadRemote(config: IRemoteServerConfig): Promise<IRemoteMo
                 );
             }
         }
-        const sandbox = {
-            module: { exports: {} as any },
-            exports: {},
-            require: createRestrictedRequire(config.name),
-            console,
-            setTimeout,
-            clearTimeout,
-            setImmediate,
-            clearImmediate,
-            URL,
-            Buffer,
-            process,
-            global,
-            globalThis,
-        };
-        sandbox.exports = sandbox.module.exports;
-        const context = vm.createContext(sandbox);
-        vm.runInContext(code, context, { timeout, filename: `${config.name}-ssr_server.js` });
-        const exported = (sandbox.module as any).exports;
-        const factory = typeof exported === "function"
-            ? exported
-            : (exported && typeof exported.default === "function" ? exported.default : null);
-        const remote = factory
-            ? factory((sandbox as any).require)
+        const allowedOrigins = Array.from(new Set([
+            config.nodeBase,
+            config.browserBase,
+            (() => {
+                try {
+                    return new URL(config.server).origin;
+                } catch {
+                    return "";
+                }
+            })(),
+        ].filter(Boolean) as string[]));
+        const sandbox = executeRemoteServerModule({
+            name: config.name,
+            code,
+            timeout,
+            allowedOrigins,
+        });
+        const exported = sandbox.exported;
+        const candidate = exported && exported.default !== undefined
+            ? exported.default
             : exported;
+        const exposeNames = Object.keys(manifest?.client?.exposes || {});
+        if (!candidate || typeof candidate.get !== "function") {
+            throw new Error(
+                `remote ${config.name} server container must implement init()/get(); `
+                + "legacy createRemote(hostRequire) factories were removed in v3.",
+            );
+        }
+        // Standard container protocol: init(shareScope)/get("./expose").
+        const remote = await resolveRemoteContainer(candidate, exposeNames, config.name);
         if (!remote || typeof remote !== "object") {
             throw new Error("remote server entry is not a factory or an expose object");
         }
@@ -321,6 +384,8 @@ export async function loadRemote(config: IRemoteServerConfig): Promise<IRemoteMo
             );
         }
         validatePeerVersions(config.name, remote);
+        const exposing = Object.keys(remote).filter(key => !key.startsWith("__"));
+        const descriptor = createRemoteDescriptor(config, manifest, remote, serverUrl, allowedOrigins);
         const result: IRemoteModule = {
             status: "ready",
             name: config.name,
@@ -328,9 +393,10 @@ export async function loadRemote(config: IRemoteServerConfig): Promise<IRemoteMo
             module: remote,
             checkedAt: Date.now(),
             manifest,
+            descriptor,
             loadMs: Date.now() - startedAt,
             attempts,
-            exposing: Object.keys(remote).filter(key => !key.startsWith("__")),
+            exposing,
         };
         registry.set(config.name, result);
         // Register into the shared registry read by the server side of
@@ -348,138 +414,102 @@ export async function loadRemote(config: IRemoteServerConfig): Promise<IRemoteMo
         logger.info("remote ready", config.name, config.server, `${result.loadMs}ms`);
         return result;
     } catch (e) {
-        // A failed BACKGROUND refresh must not take a healthy remote offline:
-        // keep the last known good module and retry after the next TTL.
+        const message = e instanceof Error ? e.message : String(e);
+        // A failed probe must never take a healthy remote offline: keep the
+        // last known good module and let a later request probe again.
         if (previous && previous.status === "ready" && previous.module) {
             const kept: IRemoteModule = {
                 ...previous,
-                error: e.message,
+                error: message,
                 checkedAt: Date.now(),
                 attempts,
             };
             registry.set(config.name, kept);
-            logger.warn("remote refresh failed, keeping last good", config.name, e.message);
+            logger.warn("remote refresh failed, keeping last good", config.name, message);
             return kept;
         }
         const now = Date.now();
-        const baseRetry = config.revalidate ?? 30000;
-        // Known-offline fast path: do not hit the network on every request.
-        // Backoff grows up to 60s so a long outage costs almost nothing.
-        const retryBase = Math.min(Math.max(baseRetry, 1000), 5000);
-        const retryDelay = Math.min(retryBase * Math.pow(2, Math.min(attempts - 1, 4)), 60000);
         const result: IRemoteModule = {
             status: "offline",
             name: config.name,
             url: config.server,
-            error: e.message,
+            error: message,
             checkedAt: now,
             loadMs: now - startedAt,
             attempts,
-            nextRetryAt: now + retryDelay,
         };
         registry.set(config.name, result);
-        logger.error("remote offline", config.name, config.server, e.message);
+        logger.error("remote offline", config.name, config.server, message);
         return result;
     }
 }
 
 /**
- * Load all remotes. Offline entries are retried in the background (bounded,
- * unref'd timers) so a host that boots before its remotes converges without a
- * restart and without blocking startup.
+ * Initial load only. There is deliberately no background retry: remote
+ * convergence belongs to a request, not to a forever-running timer.
  */
-export async function loadRemotes(
-    configs: IRemoteServerConfig[],
-    options: IRemoteLoadOptions = {},
-): Promise<IRemoteModule[]> {
-    const results = await Promise.all(configs.map(loadRemote));
-    const retry = options.retry === false ? false : (options.retry || {});
-    if (retry !== false) {
-        const attempts = Math.max(1, retry.attempts ?? 3);
-        const delayMs = Math.max(50, retry.delayMs ?? 1500);
-        const pending = new Set(results.filter(item => item.status !== "ready").map(item => item.name));
-        for (const name of Array.from(pending)) {
-            if (!remoteConfigs.has(name)) {
-                pending.delete(name);
-            }
-        }
-        if (pending.size > 0) {
-            logger.info("remote retry scheduled", Array.from(pending).join(","), `attempts=${attempts} delay=${delayMs}ms`);
-            let round = 0;
-            const tick = async () => {
-                round += 1;
-                await Promise.all(Array.from(pending).map(async (name) => {
-                    // Background convergence must bypass the known-offline fast fail.
-                    const module = await ensureRemote(name, { force: true });
-                    if (module && module.status === "ready") {
-                        pending.delete(name);
-                    }
-                }));
-                options.onRetry?.(Array.from(registry.values()));
-                if (pending.size > 0 && round < attempts) {
-                    const timer = setTimeout(tick, delayMs * round);
-                    timer.unref?.();
-                } else if (pending.size > 0) {
-                    logger.warn("remote still offline after retries", Array.from(pending).join(","));
-                } else {
-                    logger.info("remote retry converged", `round=${round}`);
-                }
-            };
-            const timer = setTimeout(tick, delayMs);
-            timer.unref?.();
-        }
-    }
-    return results;
+export async function loadRemotes(configs: IRemoteServerConfig[]): Promise<IRemoteModule[]> {
+    return Promise.all(configs.map(loadRemote));
 }
 
 /**
- * Request-path lookup. A ready remote is returned immediately; when its TTL
- * expired the refresh happens in the background, never on the response path.
- * An offline remote is retried (awaited) so a recovered remote converges.
+ * Request-scoped lookup. A ready remote is returned immediately; a failed one
+ * gets up to `attempts` probes inside this request only. The shared registry is
+ * the cross-request truth, and `refreshing` single-flights concurrent probes.
  */
 export async function ensureRemote(
     name: string,
-    options: { force?: boolean } = {},
+    options: { attempts?: number } = {},
 ): Promise<IRemoteModule | undefined> {
-    const existing = registry.get(name);
     const config = remoteConfigs.get(name);
     if (!config) {
-        return existing;
+        return registry.get(name);
     }
-    if (existing && existing.status === "ready") {
-        const ttl = config.revalidate ?? 30000;
-        if (Date.now() - (existing.checkedAt || 0) >= ttl && !refreshing.has(name)) {
-            const refresh = loadRemote(config).finally(() => refreshing.delete(name));
-            refreshing.set(name, refresh);
-            refresh.catch(() => undefined);
+    const maxAttempts = Math.max(1, Math.min(options.attempts ?? 1, 10));
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        const existing = registry.get(name);
+        if (existing && existing.status === "ready") {
+            return existing;
         }
-        return existing;
+        const inFlight = refreshing.get(name);
+        if (inFlight) {
+            const result = await inFlight;
+            if (result && result.status === "ready") {
+                return result;
+            }
+            continue;
+        }
+        const probe = loadRemote(config).finally(() => refreshing.delete(name));
+        refreshing.set(name, probe);
+        const result = await probe;
+        if (result && result.status === "ready") {
+            return result;
+        }
     }
-    // Known-offline fast fail: a request should not wait for another network
-    // timeout before the retry time has arrived. Startup retries pass force:true.
-    if (existing && existing.status === "offline"
-        && !options.force
-        && (existing.nextRetryAt || 0) > Date.now()) {
-        return existing;
-    }
-    if (refreshing.has(name)) {
-        return refreshing.get(name);
-    }
-    // Single-flight the probe after backoff too: a burst of requests must not
-    // each open their own network attempt at the same moment.
-    const probe = loadRemote(config).finally(() => refreshing.delete(name));
-    refreshing.set(name, probe);
-    return probe;
+    return registry.get(name);
 }
 
-export async function ensureRemotes(names?: string[]): Promise<IRemoteModule[]> {
+export async function ensureRemotes(
+    names?: string[],
+    options: { attempts?: number } = {},
+): Promise<IRemoteModule[]> {
     const targets = names || Array.from(remoteConfigs.keys());
-    return Promise.all(targets.map(name => ensureRemote(name)))
+    return Promise.all(targets.map(name => ensureRemote(name, options)))
         .then(items => items.filter(Boolean) as IRemoteModule[]);
 }
 
 export function getRemote(name: string): IRemoteModule | undefined {
     return registry.get(name);
+}
+
+export function getRemoteDescriptor(name: string): IRemoteDescriptor | undefined {
+    return registry.get(name)?.descriptor;
+}
+
+export function listRemoteDescriptors(): IRemoteDescriptor[] {
+    return Array.from(registry.values())
+        .map(item => item.descriptor)
+        .filter(Boolean) as IRemoteDescriptor[];
 }
 
 export function getRemoteConfig(name: string): IRemoteServerConfig | undefined {
@@ -535,7 +565,6 @@ export async function getRemoteInitialData(
     if (!remote || remote.status !== "ready" || !remote.module) {
         const error: any = new Error(`remote ${name} offline: ${remote?.error || "not registered"}`);
         error.code = "REMOTE_OFFLINE";
-        error.retryAfterMs = Math.max(0, (remote?.nextRetryAt || 0) - Date.now());
         throw error;
     }
     const expose = findExpose(remote.module, options.expose);
@@ -588,7 +617,6 @@ export function getRemoteStatus(): Array<{
     contractVersion?: string;
     checkedAt?: number;
     exposing?: string[];
-    nextRetryAt?: number;
 }> {
     return Array.from(registry.values()).map(item => ({
         name: item.name,
@@ -600,6 +628,5 @@ export function getRemoteStatus(): Array<{
         contractVersion: item.module?.__contractVersion || item.manifest?.contractVersion,
         checkedAt: item.checkedAt,
         exposing: item.exposing,
-        nextRetryAt: item.nextRetryAt,
     }));
 }

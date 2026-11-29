@@ -1,4 +1,5 @@
-import request from "../fetch.js";
+import { getBrowserDataTransport } from "../fetch.js";
+import { createBrowserDataTransport } from "./dataTransport.js";
 import { getBootRemoteAssets } from "./boot.js";
 import { getRemoteInfo } from "./remoteRuntime.js";
 import { getDataSignature } from "./componentData.js";
@@ -10,26 +11,20 @@ import { getStoreController, type IMizarStoreController } from "./storeControlle
  *
  * Imported only by the HOST client store creation, never by a remote component
  * bundle, so a remote copy does not pull axios / boot remote tables just to
- * call connect().
+ * call defineStateful().
  */
 export function createRemoteInitFetch(remoteName: string) {
     // Client-side navigation may resolve a remote through the assets endpoint,
     // in which case the boot table has no entry for it.
     const info = getRemoteInfo(remoteName) || getBootRemoteAssets()[remoteName];
     const apiBase = info && info.apiBase;
-    return (inputConfig: any) => {
-        const config = typeof inputConfig === "string" ? { url: inputConfig } : { ...inputConfig };
-        if (apiBase && typeof config.url === "string"
-            && config.url.startsWith("/") && !config.url.startsWith("//")) {
-            config.url = `${apiBase.replace(/\/+$/, "")}${config.url}`;
-        }
-        // Cross-origin remote API calls should not force credentialed CORS
-        // unless the component explicitly asks for it.
-        if (config.withCredentials === undefined) {
-            config.withCredentials = false;
-        }
-        return request(config);
-    };
+    // Cross-origin remote API calls should not force credentialed CORS
+    // unless the component explicitly asks for it.
+    const transport = createBrowserDataTransport({
+        apiBase,
+        withCredentials: false,
+    });
+    return transport.request.bind(transport);
 }
 
 function withTimeout<T>(promise: Promise<T>, timeout: number, label: string): Promise<T> {
@@ -91,7 +86,9 @@ export function installClientDataFetcher(controller: IMizarStoreController): voi
             return existing;
         }
 
-        const initFetch = owner ? createRemoteInitFetch(owner) : request;
+        const initFetch = owner
+            ? createRemoteInitFetch(owner)
+            : getBrowserDataTransport().request.bind(getBrowserDataTransport());
         let task = Promise.resolve().then(() => component.getInitialData(initFetch, {
             params: params || {},
             query: query || {},

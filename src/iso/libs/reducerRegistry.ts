@@ -10,9 +10,9 @@ import {
 /**
  * Local (host app) reducer registry.
  *
- * This module deliberately has NO data-fetching imports: `connect` imports it
- * from every bundle (including a remote container). A remote build must not
- * pull axios/fetch/page-data code just because it calls connect().
+ * This module deliberately has NO data-fetching imports: `defineStateful`
+ * imports it from every bundle (including a remote container). A remote build
+ * must not pull axios/fetch/page-data code just because it declares a module.
  *
  * Remote component reducers are NOT registered here. RemoteBoundary reads the
  * component's `__mizarMeta` and mounts the reducer on the host store through
@@ -23,21 +23,12 @@ export interface IReducerEntry {
     reducer: Reducer;
     component: any;
     subComponents?: any[];
-    /** One slice per app, retained across client-side page navigation. */
+    /** One slice per store, retained across client-side page navigation. */
     global?: boolean;
-    /** Existing app-dimension filter for `src/isomorphic/apps/<app>/` builds. */
-    app?: string;
 }
 
 const entries = new Map<string, IReducerEntry>();
 const conflicts: { reducerName: string; first: any; second: any }[] = [];
-
-function appOf(id: string): string | undefined {
-    if (!id || id.startsWith("__") || !id.includes(".")) {
-        return undefined;
-    }
-    return id.slice(0, id.indexOf("."));
-}
 
 export function registerReducerConflict(reducerName: string, first: any, second: any): void {
     conflicts.push({ reducerName, first, second });
@@ -78,7 +69,6 @@ export function registerRedux(
         component,
         subComponents,
         global: !!options.global,
-        app: appOf(reducerName),
     };
     entries.set(reducerName, entry);
 
@@ -93,15 +83,8 @@ export function getReducerEntry(id: string): IReducerEntry | undefined {
     return entries.get(id);
 }
 
-export function listReducerEntries(appId?: string): IReducerEntry[] {
-    const result: IReducerEntry[] = [];
-    for (const entry of entries.values()) {
-        if (appId && entry.app && entry.app !== appId) {
-            continue;
-        }
-        result.push(entry);
-    }
-    return result;
+export function listReducerEntries(): IReducerEntry[] {
+    return Array.from(entries.values());
 }
 
 /**
@@ -134,7 +117,8 @@ function metaIdOf(component: any): string {
 
 /**
  * Entries matching a route element / sub-component.
- * Route `name` wins (O(1)); component identity is the fallback.
+ * The module meta id / component identity is the primary key; a route `name`
+ * lookup is kept only as a legacy fallback.
  */
 export function findReducerEntries(component: any, targetName?: string): IReducerEntry[] {
     const matches: IReducerEntry[] = [];
@@ -198,13 +182,10 @@ function wrapReducer(
  * keeps retained slices stable across client-side navigation.
  */
 export function composeStore(
-    scope: Pick<IMizarStoreController, "appId" | "baseReducers" | "slices">,
+    scope: Pick<IMizarStoreController, "baseReducers" | "slices">,
 ): Record<string, Reducer> {
     const map: Record<string, Reducer> = {};
     for (const entry of entries.values()) {
-        if (scope.appId && entry.app && entry.app !== scope.appId) {
-            continue;
-        }
         if (entry.id.startsWith("__")) {
             map[entry.id] = wrapReducer(entry.reducer, entry.id, false);
             continue;

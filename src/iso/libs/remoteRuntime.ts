@@ -219,7 +219,8 @@ async function getContainer(remoteName: string, info: IPublicRemote): Promise<Co
                 await container.init(shareScope || {});
             } catch (e) {
                 // "already initialized" is fine; anything else surfaces below.
-                if (!/already initialized/i.test(String(e && e.message || e))) {
+                const message = e instanceof Error ? e.message : String(e);
+                if (!/already initialized/i.test(message)) {
                     throw e;
                 }
             }

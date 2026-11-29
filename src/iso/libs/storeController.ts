@@ -7,8 +7,8 @@ import type { Reducer } from "redux";
  *
  * The store is the one object that is already shared across bundle boundaries:
  * every mizar copy (host, remote container, nested remote) reaches it through
- * the SHARED react-redux Provider via useStore(). No module singleton, no
- * window global and no new intermediate file are required.
+ * the shared MizarStoreProvider / ModuleScope. No module singleton, no window
+ * global and no new intermediate file are required.
  *
  * A remote copy only calls the methods below; the implementation always lives
  * in the host store, so reducer composition / request-scoped SSR readers are

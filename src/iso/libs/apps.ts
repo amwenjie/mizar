@@ -1,8 +1,6 @@
 import { matchPath, matchRoutes } from "react-router-dom";
 import type { IPageRouter } from "../../interface.js";
-import { getBootApp } from "./boot.js";
 import {
-    isCatchAllRoute,
     normalizeBasePath,
     stripBase,
     stripPrefix,
@@ -11,22 +9,22 @@ import {
 /**
  * Client-side navigation model.
  *
- * The browser only knows the CURRENT app's router. A URL that the current
- * router cannot fully match (including a match on the app's catch-all) is not
- * handled in the browser: it becomes a full document request and the server
- * decides which app owns it, or returns a 404.
+ * The browser only knows the CURRENT entry's route table. The user's own route
+ * configuration decides:
+ *   - if the router matches (including a `*` catch-all the user configured),
+ *     navigation stays in the browser;
+ *   - if the router cannot match at all, navigation becomes a full document
+ *     request and the server selects the owning entry or returns 404.
  *
- * This is what makes all of the following true without shipping the whole site
- * route table to the browser:
- *   - basePath is optional and never the same/cross-SPA criterion;
- *   - a cross-SPA jump works even when the current app declares a 404 route;
- *   - an unknown URL gets an HTTP status from the server, not a client 404.
+ * The framework never reinterprets a catch-all as "ask the server"; that would
+ * make cross-entry behavior depend on whether the user happened to add `*`.
+ * This keeps the browser route table minimal (minimum data principle).
  */
 export interface INavigationContext {
     router: IPageRouter[];
     /** Reverse-proxy prefix visible to the browser, e.g. "/myapp". */
     externalBase?: string;
-    /** Current app basePath from apps.json, e.g. "/admin". */
+    /** Current entry basePath, e.g. "/admin". */
     spaBase?: string;
     /** "server" (default) sends unhandled URLs to the server; "client" keeps them local. */
     mode?: "server" | "client";
@@ -42,35 +40,6 @@ export function setNavigationContext(context: INavigationContext): void {
     externalBase = normalizeBasePath(context.externalBase || "/");
     spaBase = normalizeBasePath(context.spaBase || "/");
     navigationMode = context.mode === "client" ? "client" : "server";
-}
-
-export function getCurrentRouter(): IPageRouter[] {
-    return currentRouter;
-}
-
-export function getCurrentAppName(): string {
-    return getBootApp().name;
-}
-
-/** The current app's URL prefix (its basePath), "/" when it has none. */
-export function getCurrentBasePath(): string {
-    return spaBase !== "/" ? spaBase : normalizeBasePath(getBootApp().base || "/");
-}
-
-export function getExternalBasePath(): string {
-    return externalBase;
-}
-
-/** @deprecated The browser no longer receives the whole site route table. */
-export interface IClientApp {
-    name: string;
-    basePath?: string;
-    routes?: string[];
-}
-
-/** @deprecated Always empty; kept for source compatibility. */
-export function getClientApps(): IClientApp[] {
-    return [];
 }
 
 export function matchesPattern(pattern: string, pathname: string): boolean {
@@ -109,9 +78,15 @@ export function toAppRelativePath(value: string): string {
 }
 
 /**
- * true when the current app's router can render this URL in the browser.
- * A catch-all match is NOT "handled": it means the server must decide (other
- * app, or 404 with a real HTTP status).
+ * true when the current entry's router can render this URL in the browser.
+ *
+ * This is intentionally a pure route match: if the user configured `*` -> 404,
+ * a cross-SPA URL matches that catch-all and stays in the browser (showing the
+ * user's 404). The framework does NOT reinterpret a catch-all as "let the
+ * server decide" — user route configuration wins.
+ *
+ * Only a URL that the current router cannot match at all becomes a full
+ * document request, where the server selects the owning entry or returns 404.
  */
 export function canClientHandle(
     fullPathname: string,
@@ -132,11 +107,7 @@ export function canClientHandle(
     } catch (e) {
         return false;
     }
-    if (!branch || branch.length === 0) {
-        return false;
-    }
-    const leaf = branch[branch.length - 1].route;
-    return !isCatchAllRoute(leaf);
+    return !!branch && branch.length > 0;
 }
 
 /**
@@ -159,17 +130,4 @@ export function navigateTo(pathname: string, navigate?: (to: string) => void): v
     window.location.assign(pathname);
 }
 
-/** @deprecated The browser no longer knows other apps' routes. */
-export function getAppByPath(_pathname: string): IClientApp | null {
-    return null;
-}
 
-/** @deprecated The browser no longer knows other apps' routes. */
-export function isCrossAppPath(_pathname: string): boolean {
-    return false;
-}
-
-/** Set by bootstrap; server-rendered 404 pages must not be redirected again. */
-export function isServerNavigationMode(): boolean {
-    return navigationMode === "server";
-}

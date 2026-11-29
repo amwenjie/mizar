@@ -16,8 +16,12 @@ import type { IPublicRemote } from "./remoteRuntime.js";
  */
 export interface IMizarBoot {
     version?: number;
-    app: { name: string; base: string };
-    /** Full URL this document was rendered for (used to scope hydration data). */
+    /**
+     * Only present when runtime context is needed (e.g. a non-root basePath).
+     * A single/root SPA no longer receives an internal app name or "/" base.
+     */
+    app?: { name?: string; base?: string };
+    /** Full URL this document was rendered for (diagnostics). */
     route?: string;
     /**
      * Page scope of this document. `key` is route-derived (never an SPA name);
@@ -54,9 +58,12 @@ export function getBoot(): IMizarBoot | null {
     return (window as any).__MIZAR__ || null;
 }
 
-export function getBootApp(): IMizarBoot["app"] {
+export function getBootApp(): { name: string; base: string } {
     const boot = getBoot();
-    return boot && boot.app ? boot.app : { name: "", base: "/" };
+    return {
+        name: boot && boot.app && boot.app.name ? boot.app.name : "",
+        base: boot && boot.app && boot.app.base ? boot.app.base : "/",
+    };
 }
 
 export function getBootPage(): { key: string; reducer: string } {

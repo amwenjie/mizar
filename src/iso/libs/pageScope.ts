@@ -4,9 +4,8 @@ import type { RouteMatch } from "react-router-dom";
  * Page scope is a property of the CURRENT STORE, not a React context.
  *
  * A page key must be identical on the server and in the browser. It is derived
- * from the matched route chain only (never from apps.json / SPA name), so a
- * single-SPA deployment without config/apps.json works the same as a multi-SPA
- * deployment:
+ * from the matched route chain only (never from an Entry name or external
+ * config), so single-SPA, MPA and multi-SPA deployments use the same rule:
  *
  *   pageKey = leaf route.name || full route pattern
  *

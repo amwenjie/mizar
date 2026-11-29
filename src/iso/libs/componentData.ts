@@ -1,10 +1,10 @@
-import { useEffect, useState } from "react";
-import { useStore, useSelector } from "react-redux";
+import { useEffect } from "react";
 import type { Reducer } from "redux";
 import type { IMizarBoot } from "./boot.js";
 import { getRemoteComponent } from "./remoteLoaders.js";
 import { findReducerEntryByScopedKey } from "./reducerRegistry.js";
 import { GLOBAL_DATA_SIGNATURE, globalSliceKey } from "./globalState.js";
+import { useMizarStore } from "./moduleScope.js";
 import { sanitizeKeyPart } from "./pageScope.js";
 import { getStoreController } from "./storeController.js";
 
@@ -64,7 +64,7 @@ export function useComponentData(options: {
     global?: boolean;
 }): void {
     const { enabled, component, reducer, sliceKey, meta, global } = options;
-    const store = useStore();
+    const store = useMizarStore();
     const controller = getStoreController(store);
     const params = (controller && controller.params) || {};
     const query = (controller && controller.query) || {};
@@ -110,65 +110,6 @@ export function useComponentData(options: {
             console.error("[mizar] component getInitialData failed", sliceKey, error);
         });
     }, [enabled, component, controller, global, meta, params, query, reducer, signature, sliceKey]);
-}
-
-/**
- * Remote component data hook for the browser. The actual request is executed by
- * the HOST store controller (controller.fetchData); RemoteBoundary in a remote
- * copy only coordinates state/fallback.
- */
-export function useRemoteComponentData(options: {
-    enabled: boolean;
-    component: any;
-    sliceKey?: string;
-    reducer?: Reducer;
-    owner?: string;
-    timeout?: number;
-    global?: boolean;
-}): { data: any; error: any } {
-    const { enabled, component, sliceKey, reducer, owner, timeout, global } = options;
-    const store = useStore();
-    const controller = getStoreController(store);
-    const data = useSelector((state: any) => (sliceKey && state ? state[sliceKey] : undefined));
-    const [error, setError] = useState<any>(undefined);
-    const params = (controller && controller.params) || {};
-    const query = (controller && controller.query) || {};
-    const signature = global ? GLOBAL_DATA_SIGNATURE : getDataSignature(params, query);
-
-    useEffect(() => {
-        if (IS_SERVER_RUNTIME || !enabled || !controller || !controller.fetchData || !sliceKey || !component) {
-            return;
-        }
-        if (controller.getLoaded(sliceKey) === signature) {
-            return;
-        }
-        let alive = true;
-        setError(undefined);
-        if (typeof component.getInitialData !== "function") {
-            controller.setLoaded(sliceKey, signature);
-            return;
-        }
-        controller.fetchData({
-            component,
-            sliceKey,
-            reducer,
-            owner,
-            global: !!global,
-            params,
-            query,
-            body: {},
-            timeout,
-        }).catch((cause) => {
-            if (alive) {
-                setError(cause);
-            }
-        });
-        return () => {
-            alive = false;
-        };
-    }, [component, controller, enabled, global, owner, params, query, reducer, signature, sliceKey, timeout]);
-
-    return { data, error };
 }
 
 /**

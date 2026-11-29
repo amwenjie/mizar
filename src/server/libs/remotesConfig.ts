@@ -16,11 +16,8 @@ export interface IRemoteFederationEntry {
     client?: string;
     /** Server entry URL (explicit override). */
     serverUrl?: string;
-    /** Legacy expose names; the manifest is authoritative when present. */
-    modules?: string[];
     contractVersion?: string;
     allowedHosts?: string[];
-    revalidate?: number;
     apiBase?: string;
     cssUrl?: string;
     timeout?: number;
@@ -29,7 +26,6 @@ export interface IRemoteFederationEntry {
     manifest?: boolean;
     manifestUrl?: string;
     checksum?: string;
-    ssr?: boolean;
     [key: string]: any;
 }
 
@@ -103,7 +99,7 @@ async function fetchManifest(url: URL, timeout: number): Promise<IRemoteManifest
         }
         return (await response.json()) as IRemoteManifest;
     } catch (e) {
-        logger.debug("remote manifest fetch failed", url.href, e.message);
+        logger.debug("remote manifest fetch failed", url.href, e instanceof Error ? e.message : String(e));
         return undefined;
     }
 }
@@ -218,7 +214,6 @@ export async function resolveRemoteConfigs(federation: any): Promise<IRemoteServ
             timeout,
             contractVersion: entry.contractVersion,
             allowedHosts,
-            revalidate: entry.revalidate,
             // Remote data is fetched by the host process, so default to the
             // Node-reachable origin.
             apiBase: entry.apiBase || nodeEntry.origin,
@@ -444,15 +439,7 @@ export async function loadRemotesFromConfig(configPath?: string): Promise<IRemot
     if (configs.length === 0) {
         return [];
     }
-    const loaded = await loadRemotes(configs, {
-        // Manifests may become reachable after startup (host boots first). The
-        // retry rounds update config.manifest, so rebuild the public table the
-        // browser receives and the CSS link table with it.
-        onRetry: () => {
-            rebuildPublicCache(configs);
-            publicCacheSignature = getPublicCacheSignature(configs);
-        },
-    });
+    const loaded = await loadRemotes(configs);
     rebuildPublicCache(configs);
     publicCacheSignature = getPublicCacheSignature(configs);
     logger.info("remote registry", loaded.map(item => ({

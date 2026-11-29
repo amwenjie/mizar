@@ -51,7 +51,7 @@ export async function preloadLoadables() {
  * Preload the loadable components of the currently matched route.
  *
  * A loadable page is only evaluated when it is first rendered. Without this,
- * its `connect()` (and therefore its reducer) runs *after* the client store was
+ * its `defineStateful()` (and therefore its reducer) runs *after* the client store was
  * created, so `__PRELOADED_STATE__[reducerName]` is an unknown key and is
  * dropped (`Unexpected key ... found in preloadedState`) — the page then
  * hydrates with the reducer's initial state instead of the SSR data.

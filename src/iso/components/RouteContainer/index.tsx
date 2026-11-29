@@ -1,10 +1,9 @@
 import queryString from "query-string";
 import React, { useEffect } from "react";
-import { useStore } from "react-redux";
 import { matchRoutes, useLocation, useNavigationType, useRoutes } from "react-router-dom";
 import { loadingId } from "../../../config/index.js";
 import type { IPageRouter, IRouteContainerProps } from "../../../interface.js";
-import { reduxConnect } from "../../connect.js";
+import { useMizarStore } from "../../libs/moduleScope.js";
 import { getInitialData, getMatchedComponent } from "../../libs/metaCollector.js";
 import { findReducerEntries } from "../../libs/reducerRegistry.js";
 import { getStoreController } from "../../libs/storeController.js";
@@ -13,6 +12,7 @@ import { resolvePageKey, resolvePageParams, shouldReusePageData } from "../../li
 import { canClientHandle } from "../../libs/apps.js";
 import { getBoot } from "../../libs/boot.js";
 import getMatchedBranch from "../../libs/getMatchedBranch.js";
+import { getBrowserDataTransport } from "../../fetch.js";
 import getLoading from "../Loading/index.js";
 
 const FetchLoading = getLoading(loadingId);
@@ -71,7 +71,7 @@ function findPageReducer(element: any): string {
 function RouteContainer(props: IRouteContainerProps) {
     const { pathname, search } = useLocation();
     const navigationType = useNavigationType();
-    const store = useStore();
+    const store = useMizarStore();
     const controller = getStoreController(store);
     const matches = matchRoutes(props.pageRouter, pathname);
     const pageKey = resolvePageKey(matches);
@@ -135,13 +135,17 @@ function RouteContainer(props: IRouteContainerProps) {
                 window.location.reload();
                 return;
             }
+            const pageQuery = queryString.parse(search);
             const { preloadData, pageReducerName } = await getInitialData(
                 matchedPageCom,
                 {
                     baseUrl: fullPathname,
-                    query: queryString.parse(search),
+                    params: matchedPageCom.params || {},
+                    query: pageQuery,
+                    body: {},
                 },
                 pageKey,
+                getBrowserDataTransport(),
             );
             if (controller) {
                 controller.markPage(pageReducerName);
@@ -177,4 +181,4 @@ function RouteContainer(props: IRouteContainerProps) {
     </>);
 }
 
-export default reduxConnect()(RouteContainer);
+export default RouteContainer;

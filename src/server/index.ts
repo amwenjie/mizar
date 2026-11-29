@@ -165,8 +165,8 @@ class WebServer {
 
     protected name = "WebServer";
 
-    public server: net.Server;
-    public app: Express.Express;
+    public server!: net.Server;
+    public app!: Express.Express;
 
     constructor(options?: IWebServerOption) {
         const defaultPort = getPort();
@@ -194,6 +194,11 @@ class WebServer {
      * Allow runtime remotes to extend script/style/connect/font CSP sources
      * without hand-maintaining every remote origin in the project config.
      */
+    /** Used by bootstrap: WebServer({ notSSR: true }) enables request override. */
+    public isNotSSROptionEnabled(): boolean {
+        return !!(this.options && this.options.notSSR);
+    }
+
     public addCspSources(sources?: Partial<typeof this.cspSources>): this {
         if (!sources) {
             return this;
@@ -529,6 +534,19 @@ class WebServer {
         appendSources("fontSrc", this.cspSources.font);
         appendSources("imgSrc", this.cspSources.style);
 
+        // All response nonces are created once, before helmet evaluates its
+        // directives. The same script nonce is also a style nonce, so a
+        // framework-generated <style> (root font size) can be CSP-safe without
+        // enabling unsafe-inline.
+        this.app.use((req, res, next) => {
+            res.locals.fsResponsiveNonce = crypto.randomBytes(16).toString("base64");
+            res.locals.csDataNonce = crypto.randomBytes(16).toString("base64");
+            next();
+        });
+
+        const styleSources = Array.isArray(mergedDirectives.styleSrc)
+            ? mergedDirectives.styleSrc
+            : (mergedDirectives.styleSrc ? [mergedDirectives.styleSrc] : ["'self'"]);
         const options = {
             ...this.options?.secureHeaderOptions,
             contentSecurityPolicy: {
@@ -537,17 +555,13 @@ class WebServer {
                     ...mergedDirectives,
                     scriptSrc: [
                         "'self'",
-                        (req, res) => {
-                            const fsResponsiveNonce = crypto.randomBytes(16).toString('base64');
-                            res.locals.fsResponsiveNonce = fsResponsiveNonce;
-                            return `'nonce-${fsResponsiveNonce}'`;
-                        },
-                        (req, res) => {
-                            const csDataNonce = crypto.randomBytes(16).toString('base64');
-                            res.locals.csDataNonce = csDataNonce;
-                            return `'nonce-${res.locals.csDataNonce}'`;
-                        },
+                        (req, res) => `'nonce-${res.locals.fsResponsiveNonce}'`,
+                        (req, res) => `'nonce-${res.locals.csDataNonce}'`,
                     ].concat(existingDirectives?.scriptSrc || [], this.cspSources.script),
+                    styleSrc: [
+                        (req, res) => `'nonce-${res.locals.fsResponsiveNonce}'`,
+                        ...styleSources,
+                    ],
                 },
             }
         };
@@ -593,7 +607,8 @@ class WebServer {
                 "^/proxy": "",
             },
             on: {
-                error: (err, req, res: Http.ServerResponse, target) => {
+                // http-proxy-middleware v4 types widen `res` to ServerResponse | Socket.
+                error: (err, req, res: any, target) => {
                     res.writeHead(500, {
                         "Content-Type": "text/plain",
                     });
@@ -607,9 +622,9 @@ class WebServer {
             opt.changeOriginReferer = false;
         }
         if (opt.changeOriginReferer !== false) {
-            opt.on.proxyReq = this.changeProxyReqReferer;
+            opt.on!.proxyReq = this.changeProxyReqReferer as any;
         }
-        return createProxyMiddleware(opt);
+        return createProxyMiddleware(opt as any);
     }
 
     private setupProxyFeature() {

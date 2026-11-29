@@ -3,12 +3,10 @@ import { IProps, IState } from "./interface.js";
 
 class CycleImage extends React.Component<IProps, IState> {
 
-    private style;
     private stopPlay;
 
     constructor(props) {
         super(props);
-        this.style = { width: this.props.width, height: this.props.height };
         this.state = { showIndex: 0 };
     }
 
@@ -24,19 +22,17 @@ class CycleImage extends React.Component<IProps, IState> {
 
     public render() {
         return (
-            <div style={{
-                overflow: "hidden"
-            }}>
+            <div>
                 <div>
                     {
                         this.props.images.map((imageSrc, index) => (
                             <img
                                 key={index}
                                 src={imageSrc}
-                                style={{
-                                    ...this.style,
-                                    display: this.canDisplay(index) ? "inline" : "none",
-                                }} />
+                                width={this.props.width}
+                                height={this.props.height}
+                                hidden={!this.canDisplay(index)}
+                            />
                         ))
                     }
                 </div>

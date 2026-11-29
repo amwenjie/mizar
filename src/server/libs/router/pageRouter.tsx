@@ -9,6 +9,7 @@ import Router from "./index.js";
 import { isCatchAllRoute, stripBase } from "./routePaths.js";
 import { selectApp } from "./selectApp.js";
 import { resolvePageKey } from "../../../iso/libs/pageScope.js";
+import { resolveRenderMode } from "../../../iso/libs/renderMode.js";
 
 const logger = getLogger().getLogger("server/libs/router/pageRouter");
 
@@ -49,15 +50,17 @@ class PageRouter extends Router {
                 }
                 const pageKey = resolvePageKey(matchedRoute);
                 const leafRoute: any = matchedRoute[matchedRoute.length - 1].route;
+                const renderMode = resolveRenderMode(app, leafRoute, req.query || {});
                 const isNotFound = isCatchAllRoute(leafRoute);
                 res.status(isNotFound ? 404 : 200);
                 res.setHeader("Content-Type", "text/html; charset=utf-8");
-                if (app.client === false) {
+                if (renderMode === "server") {
                     res.setHeader("Cache-Control", app.cacheControl || "private, no-store");
                     res.setHeader("X-Robots-Tag", "noindex");
                 }
+                logger.debug("renderMode", { app: app.name, renderMode, pathname });
                 const query: any = req.query || {};
-                if (app.streaming === true || query.__stream === "1") {
+                if (query.__stream === "1") {
                     await streamResponsePage(req, res, app, matchedRoute[matchedRoute.length - 1], pageKey);
                     logger.debug("streaming HTML 已响应");
                     return;
