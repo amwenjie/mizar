@@ -144,7 +144,7 @@ function getMetaData(pageInitialState: IMetaProps) {
 }
 
 export function getErrorPageRenderString() {
-    return '<html><head><meta charset="utf-8" /><meta http-equiv="Content-Type" content="text/html; charset=utf-8" /><meta http-equiv="x-ua-compatible" content="ie=edge" /><meta name="viewport" content="width=device-width,initial-scale=1,minimum-scale=1.0,maximum-scale=1,user-scalable=no" /></head><body>鏈嶅姟鍑洪敊锛岀◢鍚庨噸璇?/body></html>';
+    return '<html><head><meta charset="utf-8" /><meta http-equiv="Content-Type" content="text/html; charset=utf-8" /><meta http-equiv="x-ua-compatible" content="ie=edge" /><meta name="viewport" content="width=device-width,initial-scale=1,minimum-scale=1.0,maximum-scale=1,user-scalable=no" /></head><body>服务出错，稍后重试</body></html>';
 }
 
 function escapeJSON(value: string): string {
@@ -681,7 +681,7 @@ async function preparePageRender(
     let jsx: React.ReactElement | null = null;
 
     if (notSSR) {
-        logger.info("app 涓?CSR 鎴栬姹傛惡甯?_notssr 鏍囧織锛岃烦杩囨湇鍔＄棣栧睆鏁版嵁鑾峰彇.");
+        logger.info("app 为 CSR 或请求携带 _notssr 标志，跳过服务端首屏数据获取.");
     } else {
         if (!matchedPageCom) {
             throw new Error("matched page component is empty");
