@@ -1,5 +1,6 @@
 import { getBootRemoteAssets, getBootRemotesEndpoint } from "./boot.js";
 import { registerRemoteComponent, getRemoteComponent } from "./remoteLoaders.js";
+import { parseModuleId } from "./remoteId.js";
 import { registerRemoteOrigin } from "./remoteRequest.js";
 
 /**
@@ -74,17 +75,6 @@ export function markRemoteFailure(name: string, error: any): void {
 
 export function getRemoteInfo(name: string): IPublicRemote | undefined {
     return remoteInfoCache.get(name) || getBootRemoteAssets()[name];
-}
-
-function splitModuleId(moduleId: string): { remoteName: string; exposeName: string } {
-    const slash = moduleId.indexOf("/");
-    if (slash < 1) {
-        throw new Error(`[mizar] invalid remote module id "${moduleId}", expected "remote/expose"`);
-    }
-    return {
-        remoteName: moduleId.slice(0, slash),
-        exposeName: moduleId.slice(slash + 1),
-    };
 }
 
 async function fetchRemoteInfo(remoteName: string): Promise<IPublicRemote> {
@@ -245,7 +235,7 @@ export async function loadRemoteExpose(moduleId: string): Promise<any> {
     if (cached) {
         return cached;
     }
-    const { remoteName, exposeName } = splitModuleId(moduleId);
+    const { remoteName, exposeName } = parseModuleId(moduleId);
     const failure = getRemoteFailure(remoteName);
     if (failure) {
         throw failure.error;

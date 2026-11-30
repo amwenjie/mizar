@@ -2,7 +2,9 @@ import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { registerRemoteComponent } from "../../iso/libs/remoteLoaders.js";
 import type { IRemoteDescriptor } from "../../iso/libs/remoteDescriptor.js";
+import { withTimeout } from "../../iso/libs/withTimeout.js";
 import getLogger from "../utils/logger.js";
+import { deriveManifestUrl, fetchRemoteManifest } from "./remoteManifest.js";
 import { createHostShareScope, executeRemoteServerModule } from "./remoteSandbox.js";
 
 const logger = getLogger().getLogger("server/libs/remoteRegistry");
@@ -99,31 +101,11 @@ const REFRESHING_KEY = "__MIZAR_REMOTE_REFRESHING__";
 const refreshing: Map<string, Promise<IRemoteModule>> = globalStore[REFRESHING_KEY]
     || (globalStore[REFRESHING_KEY] = new Map<string, Promise<IRemoteModule>>());
 
-function withTimeout<T>(promise: Promise<T>, timeout: number, label = "remote load"): Promise<T> {
-    return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`${label} timeout after ${timeout}ms`)), timeout);
-        timer.unref?.();
-        promise.then(
-            (value) => {
-                clearTimeout(timer);
-                resolve(value);
-            },
-            (error) => {
-                clearTimeout(timer);
-                reject(error);
-            },
-        );
-    });
-}
-
 function getManifestUrl(config: IRemoteServerConfig): string | null {
     if (config.manifestUrl) {
         return config.manifestUrl;
     }
-    if (!/\.js($|\?)/.test(config.server)) {
-        return null;
-    }
-    return config.server.replace(/\.js($|\?)/, ".manifest.json$1");
+    return deriveManifestUrl(config.server)?.href || null;
 }
 
 async function fetchManifest(config: IRemoteServerConfig, timeout: number): Promise<IRemoteManifest | undefined> {
@@ -136,19 +118,7 @@ async function fetchManifest(config: IRemoteServerConfig, timeout: number): Prom
     if (!url) {
         return config.manifest;
     }
-    try {
-        const response = await withTimeout(fetch(url), timeout, "remote manifest");
-        if (!response.ok) {
-            logger.debug("remote manifest unavailable", config.name, url, response.status);
-            return config.manifest;
-        }
-        const manifest = await withTimeout(response.json(), timeout, "remote manifest body");
-        logger.debug("remote manifest loaded", config.name, url);
-        return manifest as IRemoteManifest;
-    } catch (e) {
-        logger.debug("remote manifest skipped", config.name, url, e instanceof Error ? e.message : String(e));
-        return config.manifest;
-    }
+    return fetchRemoteManifest(config.name, url, timeout, config.manifest);
 }
 
 function majorOf(versionSpec?: string): number | null {

@@ -1,5 +1,5 @@
 import type { IAppRouter } from "../../../interface.js";
-import { flattenFullPatterns } from "./routePaths.js";
+import { flattenFullPatterns } from "../../../iso/libs/routePaths.js";
 
 export interface IRouteConflict {
     path: string;

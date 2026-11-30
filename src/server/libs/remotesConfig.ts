@@ -8,6 +8,7 @@ import {
     type IRemoteModule,
     type IRemoteServerConfig,
 } from "./remoteRegistry.js";
+import { deriveManifestUrl, fetchRemoteManifest } from "./remoteManifest.js";
 
 const logger = getLogger().getLogger("server/libs/remotesConfig");
 
@@ -79,29 +80,11 @@ function withNodeHost(url: URL): URL {
     return copy;
 }
 
-function getManifestUrl(browserEntry: URL, entry: IRemoteFederationEntry): URL {
+function getManifestUrl(browserEntry: URL, entry: IRemoteFederationEntry): URL | null {
     if (entry.manifestUrl) {
         return new URL(entry.manifestUrl);
     }
-    return new URL(browserEntry.href.replace(/\.js($|\?)/, ".manifest.json$1"));
-}
-
-async function fetchManifest(url: URL, timeout: number): Promise<IRemoteManifest | undefined> {
-    try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeout);
-        timer.unref?.();
-        const response = await fetch(url, { signal: controller.signal });
-        clearTimeout(timer);
-        if (!response.ok) {
-            logger.debug("remote manifest unavailable", url.href, response.status);
-            return undefined;
-        }
-        return (await response.json()) as IRemoteManifest;
-    } catch (e) {
-        logger.debug("remote manifest fetch failed", url.href, e instanceof Error ? e.message : String(e));
-        return undefined;
-    }
+    return deriveManifestUrl(browserEntry);
 }
 
 /**
@@ -173,13 +156,13 @@ export async function resolveRemoteConfigs(federation: any): Promise<IRemoteServ
         const nodeEntry = withNodeHost(browserEntry);
         const timeout = entry.timeout ?? 3000;
         const manifestUrl = getManifestUrl(browserEntry, entry);
-        const nodeManifestUrl = withNodeHost(manifestUrl);
-        const manifest = entry.manifest === false
+        const nodeManifestUrl = manifestUrl ? withNodeHost(manifestUrl) : null;
+        const manifest = entry.manifest === false || !nodeManifestUrl
             ? undefined
-            : await fetchManifest(nodeManifestUrl, timeout);
+            : await fetchRemoteManifest(name, nodeManifestUrl, timeout);
 
         let server: string | undefined = entry.serverUrl;
-        if (!server && manifest?.server?.entry) {
+        if (!server && manifest?.server?.entry && nodeManifestUrl) {
             server = new URL(manifest.server.entry, nodeManifestUrl).href;
         }
         if (!server) {
@@ -208,7 +191,7 @@ export async function resolveRemoteConfigs(federation: any): Promise<IRemoteServ
             browserEntry: browserEntry.href,
             browserBase: browserEntry.origin,
             nodeBase: nodeEntry.origin,
-            manifestUrl: nodeManifestUrl.href,
+            manifestUrl: nodeManifestUrl?.href,
             manifest,
             manifestEnabled: entry.manifest !== false,
             timeout,

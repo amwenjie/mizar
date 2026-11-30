@@ -6,7 +6,7 @@ import getRequestUrl from "../../utils/getRequestUrl.js";
 import getLogger from "../../utils/logger.js";
 import { getErrorPageRenderString, getResponsePage, streamResponsePage } from "../pageRender.js";
 import Router from "./index.js";
-import { isCatchAllRoute, stripBase } from "./routePaths.js";
+import { isCatchAllRoute, stripBase } from "../../../iso/libs/routePaths.js";
 import { selectApp } from "./selectApp.js";
 import { resolvePageKey } from "../../../iso/libs/pageScope.js";
 import { resolveRenderMode } from "../../../iso/libs/renderMode.js";

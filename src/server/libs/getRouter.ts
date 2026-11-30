@@ -11,7 +11,7 @@ import handleMeta from "./handleMeta.js";
 import PageRouter from "./router/pageRouter.js";
 import ApiRouter from "./router/apiRouter.js";
 import { assertNoRouteConflicts } from "./router/routeConflicts.js";
-import { flattenFullPatterns, normalizeBasePath } from "./router/routePaths.js";
+import { flattenFullPatterns, normalizeBasePath } from "../../iso/libs/routePaths.js";
 import getApis from "../utils/getApis.js"
 import state from "./state.js";
 import remoteAssetsController from "./remoteAssetsController.js";

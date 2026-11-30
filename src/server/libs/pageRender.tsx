@@ -15,13 +15,13 @@ import { MizarStoreProvider } from "../../iso/libs/moduleScope.js";
 import { createRemoteCollector } from "../../iso/libs/remoteContext.js";
 import { getDataSignature } from "../../iso/libs/componentData.js";
 import { GLOBAL_DATA_SIGNATURE } from "../../iso/libs/globalState.js";
-import { getMatchedComponent } from "../../iso/libs/metaCollector.js";
+import { getInitialData, getMatchedComponent } from "../../iso/libs/metaCollector.js";
+import { withTimeout } from "../../iso/libs/withTimeout.js";
 import { createPageStore } from "../../iso/libs/pageStore.js";
 import type { IMizarStoreController } from "../../iso/libs/storeController.js";
 import type { IDataTransport } from "../../iso/libs/dataTransport.js";
-import type { IAppRouter, IInitialRenderData, IMetaProps } from "../../interface.js";
+import type { IAppRouter, IMetaProps } from "../../interface.js";
 import getLogger from "../utils/logger.js";
-import getSSRInitialData from "../utils/getSSRInitialData.js";
 import { resolveRenderMode } from "../../iso/libs/renderMode.js";
 import getRequestUrl from "../utils/getRequestUrl.js";
 import state from "./state.js";
@@ -144,7 +144,7 @@ function getMetaData(pageInitialState: IMetaProps) {
 }
 
 export function getErrorPageRenderString() {
-    return '<html><head><meta charset="utf-8" /><meta http-equiv="Content-Type" content="text/html; charset=utf-8" /><meta http-equiv="x-ua-compatible" content="ie=edge" /><meta name="viewport" content="width=device-width,initial-scale=1,minimum-scale=1.0,maximum-scale=1,user-scalable=no" /></head><body>服务出错，稍后重试</body></html>';
+    return '<html><head><meta charset="utf-8" /><meta http-equiv="Content-Type" content="text/html; charset=utf-8" /><meta http-equiv="x-ua-compatible" content="ie=edge" /><meta name="viewport" content="width=device-width,initial-scale=1,minimum-scale=1.0,maximum-scale=1,user-scalable=no" /></head><body>鏈嶅姟鍑洪敊锛岀◢鍚庨噸璇?/body></html>';
 }
 
 function escapeJSON(value: string): string {
@@ -404,23 +404,6 @@ function renderAppTree(
     return extractor ? extractor.collectChunks(tree) : tree;
 }
 
-function withTimeout<T>(promise: Promise<T>, timeout: number, label: string): Promise<T> {
-    return new Promise<T>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeout}ms`)), timeout);
-        timer.unref?.();
-        promise.then(
-            (value) => {
-                clearTimeout(timer);
-                resolve(value);
-            },
-            (error) => {
-                clearTimeout(timer);
-                reject(error);
-            },
-        );
-    });
-}
-
 /**
  * Request-scoped component data reader for SSR.
  *
@@ -638,41 +621,76 @@ function createAssetRewriteStream(): Transform {
     });
 }
 
-export async function getResponsePage(
+interface IPageRenderContext {
+    req: Request;
+    res: Response;
+    app: IAppRouter;
+    pageKey: string;
+    serverOnly: boolean;
+    notSSR: boolean;
+    extractor: ChunkExtractor | null;
+    collector: any;
+    preloadData: Record<string, any>;
+    pageReducerName: string;
+    controller: IMizarStoreController | null;
+    jsx: React.ReactElement | null;
+}
+
+function installServerRemoteRuntime(
+    controller: IMizarStoreController,
+    collector: any,
+    reader: any,
+    inlineCss: boolean,
+): void {
+    controller.setRemoteRuntime({
+        readData: reader.read,
+        remoteCollector: collector,
+        inlineCss,
+        getRemoteCss: (moduleId: string) => getRemoteCssLinks([moduleId]),
+        markRemoteUnavailable: (name: string, reason?: string) => {
+            if (name && !controller.unavailable[name]) {
+                controller.unavailable[name] = { reason, retryAfterMs: 0 };
+            }
+        },
+    });
+}
+
+/**
+ * The common prefix of every page render. Both buffered and streaming output
+ * consume this context; the only difference is how the prepared tree is written
+ * to the response.
+ */
+async function preparePageRender(
     req: Request,
     res: Response,
     app: IAppRouter,
     matchedRoute: RouteMatch,
-    pageKey = "",
-): Promise<string> {
+    pageKey: string,
+    inlineCss: boolean,
+): Promise<IPageRenderContext> {
     const renderMode = resolveRenderMode(app, matchedRoute.route as any, req.query || {});
     const serverOnly = renderMode === "server";
     const notSSR = renderMode === "csr";
-    let appHtml = "";
-    let preloadData: any = {};
-    let pageReducerName = "";
     const matchedPageCom = getMatchedComponent(matchedRoute);
     const extractor = createExtractor(app, serverOnly);
     const collector = createRemoteCollector();
+    const preloadData: Record<string, any> = {};
+    let pageReducerName = "";
+    let store: any;
     let controller: IMizarStoreController | null = null;
-
-    await ensureRequestRemotes(notSSR);
+    let jsx: React.ReactElement | null = null;
 
     if (notSSR) {
-        logger.info("app 为 CSR 或请求携带 _notssr 标志，跳过服务端首屏数据获取.");
+        logger.info("app 涓?CSR 鎴栬姹傛惡甯?_notssr 鏍囧織锛岃烦杩囨湇鍔＄棣栧睆鏁版嵁鑾峰彇.");
     } else {
         if (!matchedPageCom) {
             throw new Error("matched page component is empty");
         }
+        await ensureRequestRemotes(false);
         const localTransport = createServerLocalDataTransport(req);
-        const initialData: IInitialRenderData = await getSSRInitialData(
-            matchedPageCom,
-            req,
-            pageKey,
-            localTransport,
-        );
-        preloadData = initialData.preloadData;
-        pageReducerName = initialData.pageReducerName;
+        const initialData = await getInitialData(matchedPageCom, req, pageKey, localTransport);
+        Object.assign(preloadData, initialData.preloadData || {});
+        pageReducerName = initialData.pageReducerName || "";
         preloadData[getLoadingReducerName(loadingId)] = app.meta.loading;
 
         const created = createPageStore({
@@ -684,7 +702,7 @@ export async function getResponsePage(
             preloadedState: preloadData,
             devTools: false,
         });
-        const store = created.store;
+        store = created.store;
         controller = created.controller;
         const reader = createComponentDataReader(
             req,
@@ -693,61 +711,96 @@ export async function getResponsePage(
             preloadData,
             localTransport,
         );
-        controller.setRemoteRuntime({
-            readData: reader.read,
-            remoteCollector: collector,
-            inlineCss: false,
-            getRemoteCss: (moduleId: string) => getRemoteCssLinks([moduleId]),
-            markRemoteUnavailable: (name: string, reason?: string) => {
-                if (name && !controller!.unavailable[name]) {
-                    controller!.unavailable[name] = { reason, retryAfterMs: 0 };
-                }
-            },
-        });
-
-        const jsx = renderAppTree(extractor, app, store, req);
-        // Always render through the pipeable stream and buffer until all
-        // Suspense boundaries are ready. This covers component-data suspension
-        // and nested loadable components regardless of whether the app has remotes.
-        appHtml = await runWithExtractor(extractor, () => renderToBufferedString(jsx));
+        installServerRemoteRuntime(controller, collector, reader, inlineCss);
+        jsx = renderAppTree(extractor, app, store, req);
     }
 
-    let meta = getHtmlMeta(extractor, app.meta);
-    if (serverOnly) {
-        meta.scripts = [...(app.meta.scripts || [])];
-        meta.links = [...(app.meta.links || [])];
-    }
-    if (!notSSR) {
+    return {
+        req,
+        res,
+        app,
+        pageKey,
+        serverOnly,
+        notSSR,
+        extractor,
+        collector,
+        preloadData,
+        pageReducerName,
+        controller,
+        jsx,
+    };
+}
+
+function buildPageMeta(ctx: IPageRenderContext): IMetaProps {
+    let meta = getHtmlMeta(ctx.extractor, ctx.app.meta);
+    if (ctx.serverOnly) {
         meta = {
             ...meta,
-            ...getMetaData(preloadData[pageReducerName] || {}),
+            scripts: [...(ctx.app.meta.scripts || [])],
+            links: [...(ctx.app.meta.links || [])],
         };
     }
-    const usedRemotes = collector.list();
-    const mode = resolveBootMode(serverOnly, notSSR, extractor);
-    const remoteCss: IMizarBoot["render"]["remoteCss"] = notSSR || serverOnly ? "none" : "head";
-    if (!notSSR && !serverOnly) {
-        meta = appendRemoteStyles(meta, app, getRemoteCssLinks(usedRemotes));
+    if (!ctx.notSSR) {
+        meta = {
+            ...meta,
+            ...getMetaData(ctx.preloadData[ctx.pageReducerName] || {}),
+        };
     }
+    return meta;
+}
+
+function buildPageBoot(
+    ctx: IPageRenderContext,
+    remoteCss: IMizarBoot["render"]["remoteCss"],
+): { boot: IMizarBoot; usedRemotes: string[]; mode: IMizarBoot["render"]["mode"] } {
+    const usedRemotes = ctx.collector.list();
+    const mode = resolveBootMode(ctx.serverOnly, ctx.notSSR, ctx.extractor);
     const boot = getBootstrapData(
-        preloadData,
-        app,
+        ctx.preloadData,
+        ctx.app,
         mode,
         remoteCss,
         usedRemotes,
-        getRequestUrl(req),
-        mergeUnavailable(controller ? controller.getUnavailable() : {}),
-        { key: pageKey, reducer: pageReducerName },
-        controller ? { ...controller.loadedData } : {},
+        getRequestUrl(ctx.req),
+        mergeUnavailable(ctx.controller ? ctx.controller.getUnavailable() : {}),
+        { key: ctx.pageKey, reducer: ctx.pageReducerName },
+        ctx.controller ? { ...ctx.controller.loadedData } : {},
     );
+    return { boot, usedRemotes, mode };
+}
 
+async function renderBufferedPage(ctx: IPageRenderContext): Promise<string> {
+    let appHtml = "";
+    if (!ctx.notSSR && ctx.jsx) {
+        // Buffer until all Suspense boundaries are ready. This covers
+        // component-data suspension and nested loadable components.
+        appHtml = await runWithExtractor(ctx.extractor, () => renderToBufferedString(ctx.jsx!));
+    }
+    let meta = buildPageMeta(ctx);
+    const remoteCss: IMizarBoot["render"]["remoteCss"] =
+        ctx.notSSR || ctx.serverOnly ? "none" : "head";
+    const { boot, usedRemotes } = buildPageBoot(ctx, remoteCss);
+    if (!ctx.notSSR && !ctx.serverOnly) {
+        meta = appendRemoteStyles(meta, ctx.app, getRemoteCssLinks(usedRemotes));
+    }
     const html = "<!DOCTYPE html>" + ReactDomServer.renderToStaticMarkup(getHtmlJSX({
         boot,
         appHtml,
         meta,
-        resLocals: res.locals || {},
+        resLocals: ctx.res.locals || {},
     }));
     return rewriteRemoteAssetUrls(html);
+}
+
+export async function getResponsePage(
+    req: Request,
+    res: Response,
+    app: IAppRouter,
+    matchedRoute: RouteMatch,
+    pageKey = "",
+): Promise<string> {
+    const ctx = await preparePageRender(req, res, app, matchedRoute, pageKey, false);
+    return renderBufferedPage(ctx);
 }
 
 /**
@@ -761,76 +814,14 @@ export async function streamResponsePage(
     matchedRoute: RouteMatch,
     pageKey = "",
 ): Promise<void> {
-    const renderMode = resolveRenderMode(app, matchedRoute.route as any, req.query || {});
-    const serverOnly = renderMode === "server";
-    const notSSR = renderMode === "csr";
-    const matchedPageCom = getMatchedComponent(matchedRoute);
-    if (notSSR || !matchedPageCom) {
-        const html = await getResponsePage(req, res, app, matchedRoute, pageKey);
-        res.end(html);
+    const ctx = await preparePageRender(req, res, app, matchedRoute, pageKey, true);
+    if (ctx.notSSR) {
+        res.end(await renderBufferedPage(ctx));
         return;
     }
-
-    const extractor = createExtractor(app, serverOnly);
-    const collector = createRemoteCollector();
-    await ensureRequestRemotes(notSSR);
-    const localTransport = createServerLocalDataTransport(req);
-    const initialData: IInitialRenderData = await getSSRInitialData(
-        matchedPageCom,
-        req,
-        pageKey,
-        localTransport,
-    );
-    const preloadData = initialData.preloadData;
-    const pageReducerName = initialData.pageReducerName;
-    preloadData[getLoadingReducerName(loadingId)] = app.meta.loading;
-
-    const created = createPageStore({
-        appId: app.name,
-        pageKey,
-        pageReducer: pageReducerName,
-        params: matchedPageCom.params || {},
-        query: (req.query || {}) as Record<string, any>,
-        preloadedState: preloadData,
-        devTools: false,
-    });
-    const store = created.store;
-    const controller = created.controller;
-    const reader = createComponentDataReader(
-        req,
-        store,
-        controller,
-        preloadData,
-        localTransport,
-    );
-    controller.setRemoteRuntime({
-        readData: reader.read,
-        remoteCollector: collector,
-        inlineCss: true,
-        getRemoteCss: (moduleId: string) => getRemoteCssLinks([moduleId]),
-        markRemoteUnavailable: (name: string, reason?: string) => {
-            if (name && !controller.unavailable[name]) {
-                controller.unavailable[name] = { reason, retryAfterMs: 0 };
-            }
-        },
-    });
-
-    const jsx = renderAppTree(extractor, app, store, req);
-
-    const buildMeta = (): IMetaProps => {
-        let meta = getHtmlMeta(extractor, app.meta);
-        if (serverOnly) {
-            meta = {
-                ...meta,
-                scripts: [...(app.meta.scripts || [])],
-                links: [...(app.meta.links || [])],
-            };
-        }
-        return {
-            ...meta,
-            ...getMetaData(preloadData[pageReducerName] || {}),
-        };
-    };
+    const { extractor, jsx } = ctx;
+    const controller = ctx.controller!;
+    const buildMeta = (): IMetaProps => buildPageMeta(ctx);
 
     const requestedTimeout = Number((req.query || {}).__streamTimeout);
     const streamTimeout = Number.isFinite(requestedTimeout) && requestedTimeout > 0
@@ -865,18 +856,7 @@ export async function streamResponsePage(
                 const lateStyles = (finalMeta.styles || []).slice(emittedStyles);
                 const lateLinks = (finalMeta.links || []).slice(emittedLinks);
                 const scripts = finalMeta.scripts || [];
-                const usedRemotes = collector.list();
-                const boot = getBootstrapData(
-                    preloadData,
-                    app,
-                    resolveBootMode(serverOnly, notSSR, extractor),
-                    "inline",
-                    usedRemotes,
-                    getRequestUrl(req),
-                    mergeUnavailable(controller.getUnavailable()),
-                    { key: pageKey, reducer: pageReducerName },
-                    { ...controller.loadedData },
-                );
+                const { boot } = buildPageBoot(ctx, "inline");
                 res.write("</div>");
                 res.write(rewriteRemoteAssetUrls(ReactDomServer.renderToStaticMarkup(<>
                     {boot.render.mode !== "no-hydrate" ? getStoreScriptJSX(boot, res.locals || {}) : null}
@@ -942,7 +922,7 @@ export async function streamResponsePage(
                             logger.warn("streaming fallback abort failed", e);
                         }
                         try {
-                            const html = await getResponsePage(req, res, app, matchedRoute, pageKey);
+                            const html = await renderBufferedPage(ctx);
                             if (!res.writableEnded) {
                                 // A single end still uses chunked encoding (no
                                 // Content-Length), without splitting markup at an

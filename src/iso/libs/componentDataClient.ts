@@ -3,6 +3,7 @@ import { createBrowserDataTransport } from "./dataTransport.js";
 import { getBootRemoteAssets } from "./boot.js";
 import { getRemoteInfo } from "./remoteRuntime.js";
 import { getDataSignature } from "./componentData.js";
+import { withTimeout } from "./withTimeout.js";
 import { GLOBAL_DATA_SIGNATURE } from "./globalState.js";
 import { getStoreController, type IMizarStoreController } from "./storeController.js";
 
@@ -25,22 +26,6 @@ export function createRemoteInitFetch(remoteName: string) {
         withCredentials: false,
     });
     return transport.request.bind(transport);
-}
-
-function withTimeout<T>(promise: Promise<T>, timeout: number, label: string): Promise<T> {
-    return new Promise<T>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeout}ms`)), timeout);
-        promise.then(
-            (value) => {
-                clearTimeout(timer);
-                resolve(value);
-            },
-            (error) => {
-                clearTimeout(timer);
-                reject(error);
-            },
-        );
-    });
 }
 
 const pending = new Map<string, Promise<any>>();

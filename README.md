@@ -1,6 +1,6 @@
-# mizar v3.0.0
+# mizar
 
-mizar 是同构 React 运行时：一个源码同时运行在服务端与浏览器，负责 Entry、路由、渲染模式、模块状态、数据加载、远程组件和 SSR 沙箱。构建交给 [alcor](../alcor/README.md)。
+mizar 是同构 React 运行时：一个源码同时运行在服务端与浏览器，负责 Entry、路由、渲染模式、模块状态、数据加载、远程组件和 SSR 沙箱。
 
 
 ## 1. 能力

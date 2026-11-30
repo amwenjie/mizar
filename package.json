@@ -34,7 +34,7 @@
     "@types/node": "~26.6.11",
     "@types/react": "~18.3.5",
     "@types/react-dom": "~18.3.0",
-    "alcor": "~3.0.0"
+    "alcor": "~3.0.1"
   },
   "keywords": [
     "ssr",
@@ -60,5 +60,5 @@
     "build": "alcor pack"
   },
   "type": "module",
-  "version": "3.0.0"
+  "version": "3.0.1"
 }

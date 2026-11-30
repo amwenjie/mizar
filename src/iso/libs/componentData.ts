@@ -5,6 +5,7 @@ import { getRemoteComponent } from "./remoteLoaders.js";
 import { findReducerEntryByScopedKey } from "./reducerRegistry.js";
 import { GLOBAL_DATA_SIGNATURE, globalSliceKey } from "./globalState.js";
 import { useMizarStore } from "./moduleScope.js";
+import { splitModuleId } from "./remoteId.js";
 import { sanitizeKeyPart } from "./pageScope.js";
 import { getStoreController } from "./storeController.js";
 
@@ -38,13 +39,6 @@ function stablePart(value: any): string {
 /** Signature used to re-fetch when route params/query change on the same page. */
 export function getDataSignature(params: any, query?: any): string {
     return `${stablePart(params)}|${stablePart(query)}`;
-}
-
-function splitModuleId(moduleId: string): { remoteName: string; exposeName: string } {
-    const slash = moduleId.indexOf("/");
-    return slash > 0
-        ? { remoteName: moduleId.slice(0, slash), exposeName: moduleId.slice(slash + 1) }
-        : { remoteName: moduleId, exposeName: "" };
 }
 
 /**

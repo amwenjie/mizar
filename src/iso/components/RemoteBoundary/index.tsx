@@ -2,6 +2,7 @@ import React, { Suspense, useEffect, useState } from "react";
 import { useMizarStore } from "../../libs/moduleScope.js";
 import { getBoot, getBootRemoteAssets } from "../../libs/boot.js";
 import { getRemoteComponent } from "../../libs/remoteLoaders.js";
+import { splitModuleId } from "../../libs/remoteId.js";
 import {
     getRemoteFailure,
     getRemoteInfo,
@@ -67,13 +68,6 @@ type RemoteLoadState =
     | { status: "loading"; component: null }
     | { status: "ready"; component: any }
     | { status: "error"; component: null; error: any };
-
-function splitModuleId(moduleId: string): { remoteName: string; exposeName: string } {
-    const slash = moduleId.indexOf("/");
-    return slash > 0
-        ? { remoteName: moduleId.slice(0, slash), exposeName: moduleId.slice(slash + 1) }
-        : { remoteName: moduleId, exposeName: "" };
-}
 
 /**
  * Resolve a remote component on the client, lazily. On the server this returns
